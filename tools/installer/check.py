@@ -55,10 +55,59 @@ with tempfile.TemporaryDirectory(dir=b.stage) as tmp:
         copy(src/name)
     hud=src/w.HUD
     copy(hud,hud if w.digest(hud.read_bytes())==w.STOCK else Path(str(hud)+'.em2dx_bak'))
+    # Reproduce a language pack whose first invitation has no local mixer.
+    # Use a private copy of a supported bank, never a user's live files.
+    world=w.world
+    native=game/'Audio/Win32/Localize/English_PAL'
+    regional=native.parent/'TestLocale'
+    regional.mkdir()
+    north='VO_MEANSTREET_NORTH.bnk'
+    shutil.copyfile(native/north,regional/north)
+    master=bytearray((native/'VO_ALL.bnk').read_bytes())
+    lib=world.objects(world.parts(bytes(master))[b'HIRC'][1])
+    def sound(name):
+        return lib[lib[lib[world.event_id(name)][13:17]][11:15]]
+    original=sound('msn_gus_063')
+    assert original[13]==0 and master.count(original)==1
+    # Route the first invitation through an existing streamed sound with
+    # a valid local mixer. Confirm only seven embedded entries grow DIDX.
+    target=world.objects(world.parts((native/north).read_bytes())[b'HIRC'][1])
+    streamed=next(s for s in lib.values() if s[0]==2 and s[13]==1 and
+                  s[32:36] in target and s[5:9] not in target)
+    event=lib[world.event_id(world.invites[0])]
+    action=lib[event[13:17]]
+    alternate=bytearray(master)
+    start=alternate.index(action)+11
+    alternate[start:start+4]=streamed[5:9]
+    raw=(native/north).read_bytes()
+    mixed=world.north_bank(raw,bytes(alternate),game/'Audio/English_PAL.caf')
+    parsed=world.parts(mixed)
+    assert len(parsed[b'DIDX'][1])==len(world.parts(raw)[b'DIDX'][1])+7*12
+    assert world.objects(parsed[b'HIRC'][1])[streamed[5:9]]==streamed
+    assert world.event_id(world.invites[0]) not in world.objects(world.parts(
+        world.north_bank(raw,bytes(alternate),None))[b'HIRC'][1])
+    pos=master.index(original)+40
+    master[pos:pos+4]=bytes(4)
+    (regional/'VO_ALL.bnk').write_bytes(master)
+    # Dictionary-only fixture. This tests registration, not translation.
+    (game/'Localize').mkdir()
+    shutil.copyfile(src/'Localize/ENGLISH_PAL_WIN32.dct',game/'Localize/POLISH_WIN32.dct')
+    config=game/'ConfigFiles.ini'
+    config.write_bytes(b'SupportedTextLanguages="English_PAL"\r\nSupportedAudioLanguages="English_PAL"\r\n')
     def hashes():
         return {p:w.digest(p.read_bytes()) for p in game.rglob('*') if p.is_file() and p.name not in w.DEFAULTS}
     stock=hashes()
     apply('install')
+    patched=(regional/north).read_bytes()
+    entries=world.objects(world.parts(patched)[b'HIRC'][1])
+    assert world.event_id('msn_gus_063') not in entries
+    for name in world.invites[1:]:
+        event=entries[world.event_id(name)]
+        data=entries[entries[event[13:17]][11:15]]
+        offset=world.u(data,25)
+        assert patched[offset:offset+4]==b'RIFF'
+    assert config.read_bytes()==b'SupportedTextLanguages="English_PAL:Polish"\r\nSupportedAudioLanguages="English_PAL"\r\n'
+    print('Missing Gus route skipped, remaining invitations valid, text-only locale registered',flush=True)
     expected={'em2dx.dll':b.root/'build-x86/src/core/Release/em2dx.dll',
               'em2dx_render64.exe':b.root/'build-x64/src/render64/Release/em2dx_render64.exe',
               'shaders/em2dx_pbr_toon.hlsl':b.root/'shaders/em2dx_pbr_toon.hlsl',

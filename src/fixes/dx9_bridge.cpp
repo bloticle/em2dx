@@ -64,6 +64,7 @@
 #include <unordered_map>
 
 namespace em2dx {
+namespace ui { extern std::atomic<bool> titleLoaded; }
 namespace coop { extern thread_local bool splitPass; extern thread_local unsigned fluidPane; void beforeDeviceReset(IDirect3DDevice9*); }
 
 namespace {
@@ -131,8 +132,8 @@ uint32_t g_captured_meshes = 0;
 uint32_t g_captured_texs = 0;
 
 
-InlineHook g_hook_present;
-InlineHook g_hook_dip;
+scene::DeviceMethod g_hook_present;
+scene::DeviceMethod g_hook_dip;
 thread_local scene::OpaqueBoundary opaqueBoundary;
 render_ipc::SharedSlot* writing = nullptr;
 
@@ -4224,9 +4225,49 @@ LiveHelper liveHelper;
 HRESULT STDMETHODCALLTYPE detour_present(IDirect3DDevice9* dev, const RECT* src, const RECT* dst,
                                          HWND hwnd, const RGNDATA* dirty) {
     finishSceneReply();
+    static bool translated=false;
     if (!g_stats.frame_index) {
         Microsoft::WRL::ComPtr<IDirect3DDevice9On12> dx;
         log_line("NI_ON12: interop=%08x",dev->QueryInterface(IID_PPV_ARGS(&dx)));
+        translated=dx.Get()!=nullptr;
+        IDirect3DSwapChain9* swap=nullptr;
+        if (SUCCEEDED(dev->GetSwapChain(0,&swap)) && swap) {
+            D3DPRESENT_PARAMETERS pp{};
+            swap->GetPresentParameters(&pp);
+            log_line("NI_SWAP: interval=%08x windowed=%d buffers=%u refresh=%u",pp.PresentationInterval,pp.Windowed,pp.BackBufferCount,pp.FullScreen_RefreshRateInHz);
+            swap->Release();
+        }
+    }
+    // Leave the intro's video surfaces and pipelines alone until the
+    // title is loaded. A direct level load can skip the title completely.
+    static bool prepared=false;
+    // During the opening movie the translated device can submit the same
+    // six quads at over 1,000 FPS. Leave time for the loader to advance.
+    static ULONGLONG stalledSince{};
+    static bool marked=false;
+    constexpr auto recovery=L"em2dx_boot_recovery.flag";
+    const bool title=ui::titleLoaded.load(std::memory_order_relaxed);
+    if(!prepared && !title && translated && !twinTest() &&
+       g_frame_draws==6 && g_frame_tris==12 && !g_recorded_draws) {
+        const auto now=GetTickCount64();
+        if(!stalledSince) stalledSince=now;
+        if(!marked && now-stalledSince>=30000) {
+            HANDLE file=CreateFileW(recovery,GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+            if(file!=INVALID_HANDLE_VALUE) {
+                CloseHandle(file);
+                marked=true;
+                log_line("NI_BOOT: stalled before title, next launch will use native D3D9");
+            }
+        }
+        Sleep(4);
+    } else if(stalledSince) {
+        stalledSince=0;
+        if(marked) {DeleteFileW(recovery);marked=false;}
+    }
+    if(!prepared && (title || g_frame_tris>1000)) {
+        prepared=true;
+        Microsoft::WRL::ComPtr<IDirect3DDevice9On12> dx;
+        dev->QueryInterface(IID_PPV_ARGS(&dx));
         if (dx && g_arena.is_open() && scene::OpaqueHooks::resetReady()) {
             warmup.bind(dev);
             // Learn translated pipelines on first use and prepare exact
@@ -4238,13 +4279,6 @@ HRESULT STDMETHODCALLTYPE detour_present(IDirect3DDevice9* dev, const RECT* src,
                 if (warmup.owns(device)) skin::prepareUpload(data,bytes);
                 warmup.enqueue(device,data,bytes);
             });
-        }
-        IDirect3DSwapChain9* swap=nullptr;
-        if (SUCCEEDED(dev->GetSwapChain(0,&swap)) && swap) {
-            D3DPRESENT_PARAMETERS pp{};
-            swap->GetPresentParameters(&pp);
-            log_line("NI_SWAP: interval=%08x windowed=%d buffers=%u refresh=%u",pp.PresentationInterval,pp.Windowed,pp.BackBufferCount,pp.FullScreen_RefreshRateInHz);
-            swap->Release();
         }
     }
     LARGE_INTEGER now{};
@@ -4601,43 +4635,13 @@ void close_opaque(IDirect3DDevice9* dev,IDirect3DSurface9* next,bool depthChange
 void hook_device_vtable(IDirect3DDevice9* dev) {
     if (g_device_hooked || !dev) return;
     void** vtbl = *reinterpret_cast<void***>(dev);
-    const auto* b = reinterpret_cast<const uint8_t*>(vtbl[17]);
-    log_line("DX9_BRIDGE: Present=%p bytes=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
-             b, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9]);
-    // Safe prologue match: standard Windows hotpatch 8B FF 55 8B EC (5 bytes) or 6A xx ...
-    size_t plen = 0;
-    if (b[0] == 0xE9) {
-        plen = 5; // Chain cleanly over Steam GameOverlayRenderer.dll JMP rel32
-    } else if (b[0] == 0x8B && b[1] == 0xFF && b[2] == 0x55 && b[3] == 0x8B && b[4] == 0xEC) {
-        plen = 5;
-    } else if (b[0] == 0x6A && b[2] == 0x68) {
-        plen = 7;
-    }
-    if (plen == 0) {
-        log_line("DX9_BRIDGE: skipping Present hook (unrecognized prologue).");
-        return;
-    }
-    g_device_hooked = g_hook_present.install(vtbl[17], reinterpret_cast<void*>(&detour_present), plen);
-    log_line("DX9_BRIDGE: inline-hooked Present=%p plen=%zu ok=%d", vtbl[17], plen, g_device_hooked ? 1 : 0);
-
-    const auto* d = reinterpret_cast<const uint8_t*>(vtbl[82]);
-    log_line("DX9_BRIDGE: DIP=%p bytes=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
-             d, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9]);
-    size_t dlen = 0;
-    if (d[0] == 0xE9 || (d[0] == 0x8B && d[1] == 0xFF && d[2] == 0x55 && d[3] == 0x8B && d[4] == 0xEC)) {
-        dlen = 5;
-    } else if (d[0] == 0x6A && d[2] == 0x68) {
-        dlen = 7;
-    }
-    if (g_device_hooked && dlen) {
-        scene::OpaqueHooks::install(dev,close_opaque,beforeDeviceReset);
-        log_line("DX9_BRIDGE: opaque target switch=%d depth detach=%d reset=%d",
-            int(scene::OpaqueHooks::colorReady()),int(scene::OpaqueHooks::depthReady()),int(scene::OpaqueHooks::resetReady()));
-    }
-    if (dlen > 0) {
-        bool dok = g_hook_dip.install(vtbl[82], reinterpret_cast<void*>(&detour_dip), dlen);
-        log_line("DX9_BRIDGE: inline-hooked DIP=%p dlen=%zu ok=%d", vtbl[82], dlen, dok ? 1 : 0);
-    }
+    g_device_hooked=g_hook_present.install(vtbl+17,reinterpret_cast<void*>(&detour_present));
+    bool draws=g_device_hooked && g_hook_dip.install(vtbl+82,reinterpret_cast<void*>(&detour_dip));
+    if(draws) scene::OpaqueHooks::install(dev,close_opaque,beforeDeviceReset);
+    log_line("DX9_BRIDGE: present=%d draw=%d color=%d depth=%d reset=%d wine=%d",
+        int(g_device_hooked),int(draws),int(scene::OpaqueHooks::colorReady()),
+        int(scene::OpaqueHooks::depthReady()),int(scene::OpaqueHooks::resetReady()),
+        int(GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"wine_get_version")!=nullptr));
 }
 
 // The early dummy device shares the runtime's IDirect3D9 vtable. Observe

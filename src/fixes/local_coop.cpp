@@ -948,6 +948,19 @@ bool __fastcall focusForUpdate(void* app,void*) {
 bool __fastcall measure(void* app,void*,float* interval) {
     auto original=clockHook.original<Clock>();
     const bool native=app && app==global(0x1431ef0) && !load<unsigned char>(app,0xc4);
+    // NiApplication checks this field before accepting a tick. Don't wait
+    // for a graphics callback to undo the game's 30 Hz startup value.
+    if(native && !native_timing_probe()) {
+        const unsigned limit=frameLimit();
+        const float period=limit?1.f/limit:0.f;
+        auto& current=*reinterpret_cast<float*>(static_cast<unsigned char*>(app)+0x84);
+        if(current!=period) current=period;
+        static unsigned last=~0u;
+        if(last!=limit) {
+            log_line("NI_CLOCK: game limit=%u Hz (0 = unlocked)",limit);
+            last=limit;
+        }
+    }
     const unsigned hz=native?session.hz():0;
     const unsigned pacing=native?session.pacingHz():0;
     const bool held=native && session.holdSimulation();

@@ -158,7 +158,7 @@ def archive(path, original):
 invites = ('msn_gus_063','msn_gus_047','msn_gus_034','msn_becca_006',
            'msn_becca_017','msn_becca_020','msn_becca_018','msn_becca_021')
 
-def north_bank(local, master):
+def north_bank(local, master, caf=None):
     src, dst = parts(master), parts(local)
     require(src[b'BKHD'][1][8:12] == dst[b'BKHD'][1][8:12], 'Wrong language')
     source = objects(src[b'HIRC'][1])
@@ -166,26 +166,62 @@ def north_bank(local, master):
     media = bytearray(dst[b'DATA'][1])
     index = bytearray(dst[b'DIDX'][1])
     bank_id = bytes(dst[b'BKHD'][1][4:8])
-    # Wwise 72 stores both DIDX-relative and file-absolute offsets.
-    delta = 12*len(invites)
+    # Short takes are embedded. Longer takes may stream from the locale's
+    # CAF and carry a shorter sound header. Never borrow another locale.
+    routes = []
+    occupied = set(target)
+    streams = None
+    for name in invites:
+        e = source.get(event_id(name))
+        if not e or len(e)<17 or e[0]!=4 or u(e,9)!=1:
+            continue
+        a = source.get(e[13:17])
+        if not a or len(a)<19 or a[0]!=3 or a[9:11]!=b'\x03\x04' or a[-4:]!=src[b'BKHD'][1][4:8]:
+            continue
+        sound = source.get(a[11:15])
+        if not sound or len(sound)<36 or sound[0]!=2:
+            continue
+        ids = {obj[5:9] for obj in (e,a,sound)}
+        if len(ids)!=3 or ids & occupied:
+            continue
+        data = None
+        if sound[13]==0 and sound[40:44] in target:
+            offset, size = u(sound,25), u(sound,29)
+            data = master[offset:offset+size]
+            if data[:4]!=b'RIFF' or len(data)!=size:
+                continue
+        elif sound[13]==1 and sound[32:36] in target and caf and caf.is_file():
+            with caf.open('rb') as f:
+                if streams is None:
+                    count = u(f.read(32),4)
+                    require(0<count<100000, "Invalid CAF count")
+                    streams = {k:(off,n) for k,off,n in struct.iter_unpack('<III',f.read(count*12))}
+                off,size = streams.get(u(sound,17),(0,0))
+                if size<=1024 or off+size>caf.stat().st_size:
+                    continue
+                f.seek(off)
+                if f.read(4)!=b'RIFF':
+                    continue
+        else:
+            continue
+        occupied.update(ids)
+        routes.append((sound,a,e,data))
+    if not routes:
+        return local
+    # Only embedded additions grow DIDX. Wwise stores absolute offsets too.
+    delta = 12*sum(data is not None for _,_,_,data in routes)
     for key,s in list(target.items()):
         if s[0]==2 and s[13]==0:
             require(s[21:25]==bank_id and local[u(s,25):u(s,25)+4]==b'RIFF','Unexpected embedded sound')
             target[key]=s[:25]+word(u(s,25)+delta)+s[29:]
-    for name in invites:
-        e=source[event_id(name)]
-        a=source[e[13:17]]
-        s=source[a[11:15]]
-        require((e[0],u(e,9),a[0],s[0],s[13])==(4,1,3,2,0) and s[40:44] in target,
-                'Missing native voice route '+name)
-        data=master[u(s,25):u(s,25)+u(s,29)]
-        require(data[:4]==b'RIFF' and len(data)==u(s,29), 'Invalid voice '+name)
-        media.extend(bytes(-len(media)%16))
-        index.extend(s[17:21]+word(len(media))+word(len(data)))
-        off=dst[b'DATA'][0]+8+delta+len(media)
-        media.extend(data)
-        for obj in (s[:21]+bank_id+word(off)+s[29:],a[:-4]+bank_id,e):
-            require(obj[5:9] not in target,'Duplicate bank object')
+    for sound,a,e,data in routes:
+        if data is not None:
+            media.extend(bytes(-len(media)%16))
+            index.extend(sound[17:21]+word(len(media))+word(len(data)))
+            off=dst[b'DATA'][0]+8+delta+len(media)
+            media.extend(data)
+            sound=sound[:21]+bank_id+word(off)+sound[29:]
+        for obj in (sound,a[:-4]+bank_id,e):
             target[obj[5:9]]=obj
     changes={b'DIDX':index,b'DATA':media,b'HIRC':word(len(target))+b''.join(target.values())}
     out=b''.join(k+word(len(changes.get(k,v)))+bytes(changes.get(k,v)) for k,(_,v) in dst.items())
@@ -638,7 +674,7 @@ def board_movie(raw):
 def plan(game):
     yield game/'packfiles'/'UIPinShop.pak', board_movie
     for p in sorted((game/'Audio/Win32/Localize').glob('*/VO_MEANSTREET_NORTH.bnk')):
-        yield p, lambda b,p=p:north_bank(b,p.with_name('VO_ALL.bnk').read_bytes())
+        yield p, lambda b,p=p:north_bank(b,p.with_name('VO_ALL.bnk').read_bytes(),game/'Audio'/(p.parent.name+'.caf'))
     for name in ('_dynamic','mst_interior_pennyarcade_ai','mst_interior_pintrader_ai'):
         p=game/'packfiles'/(name+'.pak')
         yield p,lambda b,p=p:stations(p,b)
@@ -691,8 +727,6 @@ def run(game, mode):
     require(mode in ('check','install','restore'), "Unknown dialogue operation")
     restore=mode=='restore'
     jobs=list(plan(game))
-    if not restore:
-        require(len(jobs)>2, "No localized voice banks found")
     changes=[]
     for p,build in jobs:
         backup=backup_path(p)
@@ -717,7 +751,22 @@ def run(game, mode):
         else:
             # Older previews stored just the originals. Regenerate their
             # expected installed bytes locally before trusting a rollback.
-            updated=build(stock)
+            if p.suffix=='.bnk' and not restore:
+                # Optional dialogue must never block an otherwise valid install.
+                # Keep existing receipts intact for uninstallation. Do not
+                # bypass the external-change guard on previously patched banks.
+                if saved and before!=stock and record.exists():
+                    require(record.read_bytes()==hash_pair(stock,before),
+                            "Refusing to overwrite external changes to "+str(p))
+                try:
+                    updated=build(stock)
+                except (FileNotFoundError,ValueError,KeyError,IndexError,struct.error) as exc:
+                    print('Skipped optional voice bank',p.parent.name,p.name,exc)
+                    continue
+                if updated==stock:
+                    continue
+            else:
+                updated=build(stock)
             # Only migrate the exact previous fixed-radius build and its original.
             previous=(p.name=='mst_interior_pennyarcade_ai.pak' and saved and
                       hash_pair(stock,before)==

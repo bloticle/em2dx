@@ -13,9 +13,11 @@
 #include "../core/flight_recorder.hpp"
 #include <windows.h>
 #include <cmath>
+#include <atomic>
 #include <cstdio>
 
 namespace em2dx::ui {
+std::atomic<bool> titleLoaded{};
 #if defined(_M_IX86)
 namespace {
 InlineHook inflateHook, getHook, setHook;
@@ -231,7 +233,10 @@ int __cdecl onInflate(Stream* stream,int flush) {
     const int result=inflateHook.original<decltype(&onInflate)>()(stream,flush);
     if (result==1 && stream && capacity>=stream->totalOut && start && start+stream->totalOut==stream->out &&
         (stream->totalOut==103722 || stream->totalOut==99520)) {
-        if(stream->totalOut==103722) log_line("NI_TITLE: credit=%d",extendTitle(start,stream->totalOut));
+        if(stream->totalOut==103722) {
+            titleLoaded.store(true,std::memory_order_relaxed);
+            log_line("NI_TITLE: credit=%d",extendTitle(start,stream->totalOut));
+        }
         log_line("NI_COOP: shell=%u extended=%d",stream->totalOut,extendTop(start,stream->totalOut) || extendPause(start,stream->totalOut));
     }
     if (result==1 && stream && stream->totalOut==coop::kShopSize && capacity>=stream->totalOut &&

@@ -1,5 +1,5 @@
 #pragma once
-#include "../core/hook.hpp"
+#include "device_method.hpp"
 #include "../core/settings.hpp"
 #include <d3d9.h>
 #include <cstring>
@@ -14,7 +14,7 @@ class OpaqueHooks {
     inline static Observer notify{};
     using ResetObserver=void(*)(Device);
     inline static ResetObserver beforeReset{};
-    inline static InlineHook color,depth,reset;
+    inline static DeviceMethod color,depth,reset;
 
     static HRESULT STDMETHODCALLTYPE resetDevice(Device dev,D3DPRESENT_PARAMETERS* params) {
         beforeReset(dev);
@@ -43,7 +43,7 @@ class OpaqueHooks {
     }
     using Warm=void(*)(Device,IDirect3DResource9*,unsigned);
     inline static Warm warm{};
-    inline static InlineHook texture,vertex,index;
+    inline static DeviceMethod texture,vertex,index;
     static HRESULT STDMETHODCALLTYPE makeTexture(Device d,UINT w,UINT h,UINT levels,DWORD usage,D3DFORMAT fmt,
         D3DPOOL pool,IDirect3DTexture9** out,HANDLE* share) {
         auto hr=texture.original<decltype(&makeTexture)>()(d,w,h,levels,usage,fmt,pool,out,share);
@@ -82,16 +82,6 @@ class OpaqueHooks {
             warm(d,*out,bytes);
         return hr;
     }
-    static bool attach(InlineHook& hook,void* entry,void* detour) {
-        const auto* t=static_cast<const uint8_t*>(entry);
-        if (t[0]==0xe9 || !std::memcmp(t,"\x8b\xff\x55\x8b\xec",5))
-            return hook.install(entry,detour,5);
-        // push imm8 followed by push imm32 or mov eax,imm32. Both
-        // seven-byte prefixes end on a complete instruction boundary.
-        if (t[0]==0x6a && (t[2]==0x68 || t[2]==0xb8))
-            return hook.install(entry,detour,7);
-        return false;
-    }
 public:
     static bool colorReady() { return color.is_installed(); }
     static bool depthReady() { return depth.is_installed(); }
@@ -101,18 +91,18 @@ public:
         notify=callback;
         if (release) {
             beforeReset=release;
-            attach(reset,table[16],reinterpret_cast<void*>(&resetDevice));
+            reset.install(table+16,reinterpret_cast<void*>(&resetDevice));
         }
-        attach(color,table[37],reinterpret_cast<void*>(&setTarget));
-        attach(depth,table[39],reinterpret_cast<void*>(&setDepth));
+        color.install(table+37,reinterpret_cast<void*>(&setTarget));
+        depth.install(table+39,reinterpret_cast<void*>(&setDepth));
     }
     static void streams(Device dev,Warm fn) {
         auto table=*reinterpret_cast<void***>(dev);
         // IDirect3DDevice9::CreateTexture, CreateVertexBuffer and CreateIndexBuffer.
         warm=fn;
-        attach(texture,table[23],reinterpret_cast<void*>(&makeTexture));
-        attach(vertex,table[26],reinterpret_cast<void*>(&makeVertices));
-        attach(index,table[27],reinterpret_cast<void*>(&makeIndices));
+        texture.install(table+23,reinterpret_cast<void*>(&makeTexture));
+        vertex.install(table+26,reinterpret_cast<void*>(&makeVertices));
+        index.install(table+27,reinterpret_cast<void*>(&makeIndices));
     }
     static void uninstall() {
         texture.uninstall(); vertex.uninstall(); index.uninstall();

@@ -2,6 +2,7 @@
 import contextlib
 import hashlib
 import json
+import re
 import sys
 import zlib
 from pathlib import Path
@@ -30,6 +31,53 @@ def digest(data):
 
 def read(p):
     return p.read_bytes() if p.exists() else None
+
+
+# Native locale names. Only expose content present in this Steam library.
+LOCALES = ("English_PAL","French_PAL","Italian","German","Spanish_PAL","Polish",
+           "Czech","Greek","Hungarian","Russian","Dutch","Spanish_NTSC",
+           "Portuguese","BrazilianPortuguese","English_NTSC","French_NTSC")
+
+
+def languages(game, config, previous, removing):
+    if not config:
+        return config, {}
+    # Only reverse our own changes when Steam has not replaced the lists.
+    # Preserve settings, comments, encoding and line endings byte for byte.
+    receipt = {}
+    for kind in ('Text','Audio'):
+        key = 'Supported'+kind+'Languages'
+        pattern = rb'(?im)^([ \t]*'+key.encode()+rb'[ \t]*=[ \t]*")([a-z0-9_:]+)(")'
+        match = re.search(pattern,config)
+        if not match:
+            continue
+        original = match[2].decode()
+        prior = previous.get(key,{})
+        if original == prior.get('after') and re.fullmatch(r'[A-Za-z0-9_:]+',prior.get('before','')):
+            original = prior['before']
+        result = original.split(':')
+        if not removing:
+            for name in LOCALES:
+                if name.lower() in (entry.lower() for entry in result):
+                    continue
+                if kind=='Text':
+                    path=game/'Localize'/(name.upper()+'_WIN32.dct')
+                    if not path.is_file():
+                        continue
+                    with path.open('rb') as f:
+                        if f.read(4)!=b'DICT':
+                            continue
+                else:
+                    folder=game/'Audio/Win32/Localize'/name
+                    if not all(p.is_file() and p.stat().st_size>32 for p in
+                               (folder/'VO_ALL.bnk',folder/'global_localized.bnk',game/'Audio'/(name+'.caf'))):
+                        continue
+                result.append(name)
+        updated=':'.join(result)
+        if updated!=original:
+            receipt[key]=dict(before=original,after=updated)
+        config=config[:match.start(2)]+updated.encode()+config[match.end(2):]
+    return config,receipt
 
 
 def version(v):
@@ -167,7 +215,14 @@ def change(game, mode, payload):
         elif mark:
             put(FACTORY,None)
             put(MARK,None)
-    put(RECEIPT,None if removing else json.dumps(dict(version=release,files=current,
+    config = 'ConfigFiles.ini'
+    if (game/config).is_file():
+        safe(game/config)
+        updated,locale_changes=languages(game,read(game/config),old.get('languages',{}),removing)
+        put(config,updated)
+    else:
+        locale_changes={}
+    put(RECEIPT,None if removing else json.dumps(dict(version=release,files=current,languages=locale_changes,
                                                     originalLoader=digest(backup))).encode())
     done = []
     try:

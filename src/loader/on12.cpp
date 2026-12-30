@@ -84,7 +84,7 @@ public:
             auto* key=strstr(json,"\"vsync\"");
             auto* colon=key?strchr(key,':'):nullptr;
             const char* value=colon?colon+1+strspn(colon+1," \t\r\n"):"";
-            int sync=!strncmp(value,"false",5)?0:!strncmp(value,"true",4)?1:2;
+            int sync=!strncmp(value,"true",4)?1:0;
             wchar_t path[MAX_PATH]{};
             auto n=GetModuleFileNameW(nullptr,path,MAX_PATH);
             if(n && n<MAX_PATH && wcsrchr(path,L'\\')) {
@@ -114,7 +114,12 @@ extern "C" IDirect3D9* WINAPI Direct3DCreate9(UINT sdk) {
         return api?new Factory(api):nullptr;
     }
 #endif
-    if (GetFileAttributesW(L"em2dx_native9.flag")==INVALID_FILE_ATTRIBUTES && !wcsstr(GetCommandLineW(),L"--safe-mode")) {
+    // All factories in a process must agree, including the dummy device.
+    static const bool manual=GetFileAttributesW(L"em2dx_native9.flag")!=INVALID_FILE_ATTRIBUTES;
+    static const bool rescue=GetFileAttributesW(L"em2dx_boot_recovery.flag")!=INVALID_FILE_ATTRIBUTES;
+    static const bool wine=GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"wine_get_version")!=nullptr;
+    const bool safe=wcsstr(GetCommandLineW(),L"--safe-mode")!=nullptr;
+    if (!manual && !safe && !rescue && !wine) {
         auto make=reinterpret_cast<PFN_Direct3DCreate9On12>(GetProcAddress(lib,"Direct3DCreate9On12"));
         D3D9ON12_ARGS opt{}; opt.Enable9On12=TRUE;
         // Keep opaque import and the game's overlay on the same timeline.
@@ -138,7 +143,11 @@ extern "C" IDirect3D9* WINAPI Direct3DCreate9(UINT sdk) {
         if (make) if (auto* factory=make(sdk,&opt,1)) return new Factory(factory);
     }
     auto make=reinterpret_cast<decltype(&Direct3DCreate9)>(GetProcAddress(lib,"Direct3DCreate9"));
-    return make?make(sdk):nullptr;
+    auto* factory=make?make(sdk):nullptr;
+    // DXVK implements D3D9 directly. Still apply the game's selected
+    // presentation interval instead of inheriting a half-refresh interval.
+    if(factory && wine && !safe && !manual) return new Factory(factory);
+    return factory;
 }
 extern "C" int WINAPI D3DPERF_BeginEvent(D3DCOLOR color,LPCWSTR name) {
     static auto begin=reinterpret_cast<decltype(&D3DPERF_BeginEvent)>(GetProcAddress(runtime(),"D3DPERF_BeginEvent"));
