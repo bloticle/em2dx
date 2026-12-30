@@ -1,0 +1,8 @@
+add_library(dinput8 SHARED dinput8_proxy.cpp dinput8.def)
+target_include_directories(dinput8 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../core)
+set_target_properties(dinput8 PROPERTIES OUTPUT_NAME "dinput8" SUFFIX ".dll")
+target_link_libraries(dinput8 PRIVATE kernel32 user32)
+add_library(em2dx_on12 SHARED on12.cpp on12.def)
+set_target_properties(em2dx_on12 PROPERTIES OUTPUT_NAME d3d9)
+add_executable(em2dx_restore_display restore_display.cpp)
+target_link_libraries(em2dx_restore_display PRIVATE user32)

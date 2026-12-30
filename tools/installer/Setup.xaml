@@ -1,0 +1,64 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="EM2DX" Width="482" SizeToContent="Height" WindowStartupLocation="CenterScreen"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        ResizeMode="NoResize" FontFamily="Segoe UI" UseLayoutRounding="True">
+  <Window.Resources>
+    <Style TargetType="Button">
+      <Setter Property="Foreground" Value="#ACBED1"/>
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border CornerRadius="10" Background="{TemplateBinding Background}" x:Name="Box">
+              <Grid>
+                <Border x:Name="Tint" CornerRadius="10"/>
+                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+              </Grid>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Tint" Property="Background" Value="#22FFFFFF"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Tint" Property="Background" Value="#22FFFFFF"/></Trigger>
+              <Trigger Property="IsPressed" Value="True"><Setter TargetName="Tint" Property="Background" Value="#26000000"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Box" Property="Opacity" Value="0.66"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Window.Resources>
+  <Border CornerRadius="18" BorderThickness="1" BorderBrush="#304358">
+    <Border.Background>
+      <RadialGradientBrush Center="0.5,0.27" GradientOrigin="0.5,0.27" RadiusX="0.72" RadiusY="0.76">
+        <GradientStop Offset="0" Color="#142E43"/>
+        <GradientStop Offset="1" Color="#090F1B"/>
+      </RadialGradientBrush>
+    </Border.Background>
+    <Grid>
+      <StackPanel Margin="38,50,38,17">
+        <Image x:Name="Logo" Width="382" Height="125" RenderOptions.BitmapScalingMode="HighQuality"/>
+        <Grid x:Name="Chooser" Visibility="Collapsed" Margin="0,20,0,0">
+          <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="48"/></Grid.ColumnDefinitions>
+          <Border CornerRadius="7" Background="#080F19" BorderBrush="#38546D" BorderThickness="1">
+            <TextBox x:Name="Folder" Background="Transparent" Foreground="White" CaretBrush="White" VerticalContentAlignment="Center" Padding="9,0" BorderThickness="0" AutomationProperties.Name="Game folder"/>
+          </Border>
+          <Button x:Name="Browse" Grid.Column="1" Background="#1A3044" Margin="6,0,0,0" Height="36" Content="•••" AutomationProperties.Name="Choose folder"/>
+        </Grid>
+        <Button x:Name="Primary" Width="228" Height="50" FontSize="19" FontWeight="SemiBold" Foreground="#061725" Margin="0,31,0,16" IsDefault="True">
+          <Button.Background>
+            <LinearGradientBrush StartPoint="0,0" EndPoint="1,0.5">
+              <GradientStop Offset="0" Color="#24EDAD"/>
+              <GradientStop Offset="1" Color="#39C9FA"/>
+            </LinearGradientBrush>
+          </Button.Background>
+        </Button>
+        <Button x:Name="Advanced" Width="90" Height="30" Content="Advanced"/>
+      </StackPanel>
+      <Button x:Name="Close" HorizontalAlignment="Right" VerticalAlignment="Top" Width="30" Height="30" Margin="8" AutomationProperties.Name="Close">
+        <Path Stroke="#ABC0CB" StrokeThickness="1.45" Data="M0,0 L10,10 M10,0 L0,10"/>
+      </Button>
+    </Grid>
+  </Border>
+</Window>
