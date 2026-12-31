@@ -55,6 +55,28 @@ def runtimes(game):
             raise ValueError(f'Unexpected Microsoft package {path}')
     return files
 
+def file_info(title,release):
+    """Describe a program in its Windows file properties."""
+    path=stage/(title.replace(' ','')+'.Info.cs')
+    path.write_text('using System.Reflection;\n'
+        f'[assembly: AssemblyTitle("{title}")]\n'
+        '[assembly: AssemblyProduct("EM2DX")]\n'
+        '[assembly: AssemblyCompany("Bloticle")]\n'
+        '[assembly: AssemblyDescription("Epic Mickey 2 mod. https://github.com/bloticle/em2dx")]\n'
+        f'[assembly: AssemblyVersion("{release}.0")]\n'
+        f'[assembly: AssemblyFileVersion("{release}.0")]\n'
+        f'[assembly: AssemblyInformationalVersion("{release}")]\n')
+    return path
+
+def authenticode(*files):
+    """Sign with the publisher's certificate, if one is configured."""
+    cert=os.getenv('EM2DX_SIGN_CERT')
+    if not cert:
+        return
+    run([os.getenv('EM2DX_SIGNTOOL','signtool'),'sign','/sha1',cert,'/fd','SHA256',
+         '/tr',os.getenv('EM2DX_TIMESTAMP','http://timestamp.digicert.com'),'/td','SHA256',
+         '/d','EM2DX','/du','https://github.com/bloticle/em2dx',*files],check=True)
+
 def compile_cs(out, *sources, gui=False, resources=None, main=None):
     args = [framework/'csc.exe','/nologo','/optimize+','/platform:x64','/out:'+str(out)]
     if gui:
@@ -123,6 +145,7 @@ def build(game,out,release,freeze):
     payload.mkdir(exist_ok=True)
     assert (core/'InstallCore.exe').is_file()
     assert (core/'InstallCore.exe').stat().st_mtime >= max(p.stat().st_mtime for p in (here/'worker.py',here.parent/'neverwas.py'))
+    authenticode(core/'InstallCore.exe')
     (payload/'version').write_text(release)
     logo = root/'src/ui/em2dx.png'
     with Image.open(logo) as img:
@@ -139,8 +162,9 @@ def build(game,out,release,freeze):
     generated.write_text('internal static class Build { public const string Key="'+pub.read_text().strip()+
                          '"; public const string Version="'+release+'"; }\n')
     art={p.stem:p for p in (here/'art').glob('*.png')}
-    compile_cs(payload/'em2dx_update.exe',here/'Update.cs',here/'UpdateWindow.cs',generated,gui=True,
-               resources={'logo':logo,**art})
+    compile_cs(payload/'em2dx_update.exe',here/'Update.cs',here/'UpdateWindow.cs',generated,
+               file_info('EM2DX Updater',release),gui=True,resources={'logo':logo,**art})
+    authenticode(payload/'em2dx_update.exe')
 
     raw=game/w.HUD
     if w.digest(raw.read_bytes())!=w.STOCK:
@@ -158,6 +182,8 @@ def build(game,out,release,freeze):
             'em2dx_pins.ini':'docs/em2dx_pins.ini.example',
             'dinput8.dll':'build-x86/src/loader/Release/dinput8.dll',
             'd3d9.dll':'build-x86/src/loader/Release/d3d9.dll'}
+    # Sign the build outputs so check.py still compares identical files.
+    authenticode(*(root/p for p in source.values() if p.endswith(('.dll','.exe'))))
     for name in (*w.FILES,*w.DEFAULTS,w.INPUT,w.FACTORY):
         if name=='em2dx_update.exe':
             continue
@@ -180,8 +206,11 @@ def build(game,out,release,freeze):
         '    internal static readonly System.Collections.Generic.Dictionary<string,string> Files = '
         'new System.Collections.Generic.Dictionary<string,string> {\n'+''.join(
         f'        {{"{key}","{digest}"}},\n' for key,digest in {**runtime_hashes,**directx_hashes}.items())+'    };\n}\n')
-    compile_cs(setup,here/'Setup.cs',here/'UpdateWindow.cs',here/'Runtimes.cs',hashes,generated,gui=True,
+    compile_cs(setup,here/'Setup.cs',here/'UpdateWindow.cs',here/'Runtimes.cs',hashes,generated,
+               file_info('EM2DX Setup',release),gui=True,
                resources={'payload':stage/'payload.zip','ui':here/'Setup.xaml','logo':logo,**art,**runtime_files})
+    # This changes the file, so it must come before the updater signature below.
+    authenticode(setup)
     if setup.stat().st_size>64*1024*1024:
         raise ValueError('Installer exceeds updater download limit')
     run([signer,pub,setup,release],check=True)
