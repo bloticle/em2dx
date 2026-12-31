@@ -205,6 +205,10 @@ static int check_direct_masks(IDirect3DDevice9* dev,bool scroll=false) {
 static bool check_static_route() {
     using namespace em2dx;
     scene::StaticColorRoute s{};
+    static_assert(scene::requiresLiveConstants(scene::metalSheenPS) &&
+                  scene::requiresLiveConstants(scene::singleUvMaskPS) &&
+                  scene::requiresLiveConstants(scene::emissiveMaskPS) &&
+                  !scene::requiresLiveConstants(scene::staticColorPS));
     D3DSURFACE_DESC rt{};
     rt.Width=2560; rt.Height=1440; rt.Format=D3DFMT_X8R8G8B8;
     render_ipc::SceneDrawCmd dc{};
@@ -256,7 +260,15 @@ static bool check_static_route() {
             missing=draw;
             missing.surface.harmonics[7][1]=0;
             if(s.eligible(missing,pair)) return false;
+            if(!s.eligible(missing,scene::singleUvMaskPS) || s.eligible(draw,scene::singleUvMaskPS)) return false;
         }
+        draw.surface.shader_flags=0x104;
+        draw.surface.harmonics[7][2]=2;
+        if(!s.eligible(draw,scene::metalSheenPS) || s.eligible(draw,scene::emissiveMaskPS)) return false;
+        draw.surface.shader_flags|=render_ipc::kEmission;
+        if(s.eligible(draw,scene::metalSheenPS) || !s.eligible(draw,scene::emissiveMaskPS)) return false;
+        draw.surface.emission_texture=0;
+        if(s.eligible(draw,scene::emissiveMaskPS)) return false;
     }
     if (!test(dc) || !s.eligible(dc,point) || !s.eligible(dc,full) ||
         s.eligible(dc,full^1) || s.eligible(dc,scene::staticColorVS)) return false;

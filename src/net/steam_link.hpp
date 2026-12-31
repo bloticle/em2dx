@@ -129,7 +129,7 @@ public:
     }
     template<class Receive> bool drain(Receive receive,bool* backlog=nullptr) {
         if (backlog) *backlog=false;
-        for (int i=0;i<32;++i) {
+        for (int i=0;i<64;++i) {
             SteamNetworkingMessage_t* msg=nullptr;
             int n=api_->ReceiveMessagesOnConnection(conn_,&msg,1);
             if (n<=0) return n==0;

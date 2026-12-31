@@ -43,13 +43,27 @@ bool load_real_dinput8() {
 }
 
 BOOL CALLBACK init_em2dx_once(PINIT_ONCE, PVOID, PVOID*) {
+    // Neutralize the PCGamingWiki Intel OpenSSL workaround env var for this process;
+    // leaving a 64-bit OPENSSL_ia32cap mask set breaks 32-bit OpenSSL/GNS init.
+    SetEnvironmentVariableW(L"OPENSSL_ia32cap", nullptr);
     load_real_dinput8();
     // Defer em2dx.dll init until after Steam DRM unpacks .text (first DirectInput8Create call).
     const wchar_t* cmd = GetCommandLineW();
     bool safe_mode = (cmd && wcsstr(cmd, L"--safe-mode") != nullptr);
     if (!safe_mode) {
         g_em2dx = LoadLibraryW(L"em2dx.dll");
-        if (g_em2dx) {
+        if (!g_em2dx) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_MOD_NOT_FOUND || err == ERROR_DLL_INIT_FAILED) {
+                wchar_t msg[512]{};
+                swprintf_s(msg,
+                    L"EM2DX could not load em2dx.dll (error 0x%08lX).\n\n"
+                    L"Install or repair the Microsoft Visual C++ 2015-2022 Redistributable (x86):\n"
+                    L"https://aka.ms/vs/17/release/vc_redist.x86.exe",
+                    err);
+                MessageBoxW(nullptr, msg, L"EM2DX Missing Visual C++ (x86)", MB_OK | MB_ICONERROR);
+            }
+        } else {
             using em2dx_boot_t = bool(__cdecl*)();
             auto boot = reinterpret_cast<em2dx_boot_t>(GetProcAddress(g_em2dx, "em2dx_bootstrap"));
             if (boot) boot();
@@ -67,6 +81,7 @@ BOOL CALLBACK init_em2dx_once(PINIT_ONCE, PVOID, PVOID*) {
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
+        SetEnvironmentVariableW(L"OPENSSL_ia32cap", nullptr);
 #if defined(EM2DX_ALLY_TEST) && defined(EM2DX_TRAVEL_TEST) && defined(EM2DX_NET_TEST)
         // Scope DEM2's application mutex to this QA guest. This is the
         // literal in game data, not a hook on any OS or Steam function.
@@ -81,7 +96,13 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
             if (nt->OptionalHeader.SizeOfImage>=offset+sizeof(name) &&
                 !memcmp(base+offset,name,sizeof(name)) &&
                 VirtualProtect(base+offset,4,PAGE_READWRITE,&old)) {
-                memcpy(base+offset,"TWIN",4);
+                if (GetEnvironmentVariableW(L"EM2DX_QA_SOLO_RENDER",opt,2)==1 && opt[0]==L'1') {
+                    // A terminated GPU client may retain its mutex while
+                    // Windows retires driver resources between test runs.
+                    const DWORD pid=GetCurrentProcessId();
+                    for(unsigned i=0;i<4;++i)
+                        base[offset+i]="0123456789ABCDEF"[(pid>>(4*i))&15];
+                } else memcpy(base+offset,"TWIN",4);
                 VirtualProtect(base+offset,4,old,&old);
             }
         }

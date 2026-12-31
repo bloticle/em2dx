@@ -6,6 +6,7 @@
 #include "solo_wheel.hpp"
 #include "scene_location.hpp"
 #include "gamebryo_scene.hpp"
+#include "scenery_guard.hpp"
 #include "retail_shaders.hpp"
 #include "vertex_cache.hpp"
 #include "fragment_shaders.hpp"
@@ -18,6 +19,9 @@
 #include "remote_light.hpp"
 #include "fire_light.hpp"
 #include "actor_pack.hpp"
+#include "actor_batch.hpp"
+#include "../render64/vertex_packet.hpp"
+#include "mesh_residency.hpp"
 #include "actor_ink.hpp"
 #include "cloth_probe.hpp"
 #include "actor_curve_probe.hpp"
@@ -69,6 +73,8 @@ namespace coop { extern thread_local bool splitPass; extern thread_local unsigne
 
 namespace {
 skin::ClothPose cloth;
+skin::ActorBatch actorBatch;
+unsigned actorPackets{},staticPackets{},packetChecks{},packetErrors{};
 unsigned clothIndex{};
 
 // Transparent draws arrive after opaque lighting. Publish the preceding
@@ -129,6 +135,7 @@ render_ipc::TexArenaHandle g_tex_arena;
 std::unordered_map<uint64_t, uint32_t> g_mesh_cache; // (vb << 32 | ib) -> mesh_id (1-based)
 std::unordered_map<uintptr_t, uint32_t> g_tex_cache; // IDirect3DTexture9* -> tex_id (1-based)
 uint32_t g_captured_meshes = 0;
+scene::MeshResidency residency;
 uint32_t g_captured_texs = 0;
 
 
@@ -280,12 +287,49 @@ render_ipc::TexFormat map_d3d_format(D3DFORMAT fmt) {
     }
 }
 
+template<class T>
+struct FrameIdCache {
+    struct Slot { Microsoft::WRL::ComPtr<T> keep; uint32_t id{}; };
+    Slot slots[256]{};
+    uint16_t dirty[256]{};
+    unsigned dirtyCount{};
+    static unsigned index(T* ptr) {
+        return unsigned((reinterpret_cast<uintptr_t>(ptr) >> 5) ^ (reinterpret_cast<uintptr_t>(ptr) >> 13)) & 255u;
+    }
+    bool lookup(T* ptr, uint32_t& out) const {
+        const auto& s = slots[index(ptr)];
+        if (s.keep.Get() == ptr) { out = s.id; return true; }
+        return false;
+    }
+    void store(T* ptr, uint32_t id) {
+        const unsigned i = index(ptr);
+        if (!slots[i].keep) dirty[dirtyCount++] = uint16_t(i);
+        slots[i].keep = ptr;
+        slots[i].id = id;
+    }
+    void clear() {
+        for (unsigned i = 0; i < dirtyCount; ++i) {
+            slots[dirty[i]].keep.Reset();
+            slots[dirty[i]].id = 0;
+        }
+        dirtyCount = 0;
+    }
+};
+FrameIdCache<IDirect3DBaseTexture9> g_frame_tex_cache;
+FrameIdCache<IDirect3DIndexBuffer9> g_frame_ib_cache;
+
 uint32_t capture_tex_if_new(IDirect3DDevice9* dev, UINT stage = 0) {
     if (!g_tex_arena.is_open()) return 0;
 
     IDirect3DBaseTexture9* base_tex = nullptr;
     if (FAILED(dev->GetTexture(stage, &base_tex)) || !base_tex) return 0;
+    uint32_t cached_id = 0;
+    if (g_frame_tex_cache.lookup(base_tex, cached_id)) {
+        base_tex->Release();
+        return cached_id;
+    }
     if (base_tex->GetType() != D3DRTYPE_TEXTURE) {
+        g_frame_tex_cache.store(base_tex, 0);
         base_tex->Release();
         return 0;
     }
@@ -295,6 +339,7 @@ uint32_t capture_tex_if_new(IDirect3DDevice9* dev, UINT stage = 0) {
     if (!key) { tex->Release(); return 0; }
     auto it = g_tex_cache.find(key);
     if (it != g_tex_cache.end()) {
+        g_frame_tex_cache.store(base_tex, it->second);
         tex->Release();
         return it->second;
     }
@@ -341,6 +386,11 @@ uint32_t capture_tex_if_new(IDirect3DDevice9* dev, UINT stage = 0) {
             return 0;
         }
         total_bytes+=rows*pitch;
+        if (!g_tex_arena.ensure_data(tail+total_bytes)) {
+            tex->UnlockRect(level);
+            tex->Release();
+            return 0;
+        }
         if (!argb4444 && UINT(lr.Pitch)==pitch) {
             memcpy(packed+offset,lr.pBits,size_t(rows)*pitch);
         } else for (UINT r=0;r<rows;++r) {
@@ -385,120 +435,9 @@ uint32_t capture_tex_if_new(IDirect3DDevice9* dev, UINT stage = 0) {
     return tex_id;
 }
 
-static float half_to_float(uint16_t h) {
-    uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
-    uint32_t exp  = (h >> 10) & 0x1Fu;
-    uint32_t mant = h & 0x03FFu;
-    uint32_t f;
-    if (exp == 0) {
-        if (mant == 0) {
-            f = sign;
-        } else {
-            exp = 1;
-            while ((mant & 0x0400u) == 0) { mant <<= 1; --exp; }
-            mant &= 0x03FFu;
-            f = sign | ((exp + 112u) << 23) | (mant << 13);
-        }
-    } else if (exp == 31) {
-        f = sign | 0x7F800000u | (mant << 13);
-    } else {
-        f = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float out;
-    memcpy(&out, &f, sizeof(out));
-    return out;
-}
-
-// Match the actual declaration width, including the final packed vertex
-// at the end of a stream. Zero means the decoder has no implementation.
-static unsigned attr_bytes(unsigned type) {
-    switch (type) {
-        case D3DDECLTYPE_FLOAT1: case D3DDECLTYPE_SHORT2: case D3DDECLTYPE_SHORT2N:
-        case D3DDECLTYPE_FLOAT16_2: case D3DDECLTYPE_D3DCOLOR: case D3DDECLTYPE_UBYTE4N: return 4;
-        case D3DDECLTYPE_FLOAT2: case D3DDECLTYPE_SHORT4: case D3DDECLTYPE_SHORT4N:
-        case D3DDECLTYPE_FLOAT16_4: return 8;
-        case D3DDECLTYPE_FLOAT3: return 12;
-        case D3DDECLTYPE_FLOAT4: return 16;
-        default: return 0;
-    }
-}
-
-static bool decode_attr_f(const uint8_t* p, uint32_t type, bool is_normal, int max_comps, float* out) {
-    for (int i = 0; i < max_comps; ++i) out[i] = 0.0f;
-    switch (type) {
-        case D3DDECLTYPE_FLOAT1:
-            memcpy(out, p, 4);
-            return true;
-        case D3DDECLTYPE_FLOAT2:
-            memcpy(out, p, max_comps >= 2 ? 8 : 4);
-            return true;
-        case D3DDECLTYPE_FLOAT3:
-            memcpy(out, p, (max_comps >= 3 ? 3 : max_comps) * 4);
-            return true;
-        case D3DDECLTYPE_FLOAT4:
-            memcpy(out, p, (max_comps >= 4 ? 4 : max_comps) * 4);
-            return true;
-        case D3DDECLTYPE_UBYTE4N: {
-            for (int i = 0; i < max_comps && i < 4; ++i) {
-                float v = static_cast<float>(p[i]) / 255.0f;
-                out[i] = is_normal ? (v * 2.0f - 1.0f) : v;
-            }
-            return true;
-        }
-        case D3DDECLTYPE_D3DCOLOR: {
-            // BGRA byte order in memory
-            float r = static_cast<float>(p[2]) / 255.0f;
-            float g = static_cast<float>(p[1]) / 255.0f;
-            float b = static_cast<float>(p[0]) / 255.0f;
-            if (max_comps >= 1) out[0] = is_normal ? (r * 2.0f - 1.0f) : r;
-            if (max_comps >= 2) out[1] = is_normal ? (g * 2.0f - 1.0f) : g;
-            if (max_comps >= 3) out[2] = is_normal ? (b * 2.0f - 1.0f) : b;
-            if (max_comps >= 4) out[3] = float(p[3])/255.0f;
-            return true;
-        }
-        case D3DDECLTYPE_SHORT2: {
-            int16_t s[2]{};
-            memcpy(s, p, 4);
-            if (max_comps >= 1) out[0] = static_cast<float>(s[0]);
-            if (max_comps >= 2) out[1] = static_cast<float>(s[1]);
-            return true;
-        }
-        case D3DDECLTYPE_SHORT4: {
-            int16_t s[4]{};
-            memcpy(s, p, 8);
-            for (int i = 0; i < max_comps && i < 4; ++i) out[i] = static_cast<float>(s[i]);
-            return true;
-        }
-        case D3DDECLTYPE_SHORT2N: {
-            int16_t s[2]{};
-            memcpy(s, p, 4);
-            if (max_comps >= 1) out[0] = static_cast<float>(s[0]) / 32767.0f;
-            if (max_comps >= 2) out[1] = static_cast<float>(s[1]) / 32767.0f;
-            return true;
-        }
-        case D3DDECLTYPE_SHORT4N: {
-            int16_t s[4]{};
-            memcpy(s, p, 8);
-            for (int i = 0; i < max_comps && i < 4; ++i) out[i] = static_cast<float>(s[i]) / 32767.0f;
-            return true;
-        }
-        case D3DDECLTYPE_FLOAT16_2: {
-            uint16_t h[2]{};
-            memcpy(h, p, 4);
-            if (max_comps >= 1) out[0] = half_to_float(h[0]);
-            if (max_comps >= 2) out[1] = half_to_float(h[1]);
-            return true;
-        }
-        case D3DDECLTYPE_FLOAT16_4: {
-            uint16_t h[4]{};
-            memcpy(h, p, 8);
-            for (int i = 0; i < max_comps && i < 4; ++i) out[i] = half_to_float(h[i]);
-            return true;
-        }
-        default:
-            return false;
-    }
-}
+using vertex::attr_bytes;
+using vertex::decode_attr_f;
+using vertex::half_to_float;
 
 // Driver mappings of streaming skin buffers can be write-combined. Fetch
 // whole cache lines before decoding interleaved attributes. Scalar reads
@@ -530,6 +469,7 @@ static const uint8_t* stage_skin(const uint8_t* src, unsigned bytes, unsigned sl
 // A revision change updates the same arena slot instead of consuming a new
 // one per animation frame. Both the full and shortcut lookup consult it.
 uint64_t meshRevisions[render_ipc::kMaxMeshAssets]{};
+scene::StreamWrites::Ticket meshStreams[render_ipc::kMaxMeshAssets]{};
 bool trackedScenery(uint64_t id) {
     const auto* arena=g_arena.get();
     if (!arena || !id || id>render_ipc::kMaxMeshAssets || id>arena->mesh_count || !meshRevisions[id-1]) return false;
@@ -563,6 +503,7 @@ void clearStaticLookups() {
 }
 unsigned fastHits=0,fastChecked=0,fastErrors=0;
 bool checkStatic=false;
+static bool async_actor_allowed();
 uint32_t capture_mesh_if_new(IDirect3DDevice9* dev,uint32_t program=0,int depthLayout=-1,bool actor=false,bool metalProp=false,scene::TangentRange range={}) {
     const bool glow=(program&render_ipc::kGlow)!=0;
     const bool alpha=render_ipc::alpha_surface(program);
@@ -589,7 +530,12 @@ uint32_t capture_mesh_if_new(IDirect3DDevice9* dev,uint32_t program=0,int depthL
     const bool scenery=!actor && !program;
     skin::StreamRevision revision{};
     auto* watch=scenery?&revision:nullptr;
-    const auto vid=skin::resource_identity(vb0,watch), iid=resource_id(ib);
+    const auto vid=skin::resource_identity(vb0,watch);
+    uint32_t iid=0;
+    if (!g_frame_ib_cache.lookup(ib,iid)) {
+        iid=resource_id(ib);
+        if (iid) g_frame_ib_cache.store(ib,iid);
+    }
     if (!vid || !iid) { vb0->Release(); ib->Release(); return 0; }
     uint64_t key=(uint64_t(vid)<<32)|iid;
     key ^= uint64_t(stream0_stride)*0x85ebca77;
@@ -604,7 +550,10 @@ uint32_t capture_mesh_if_new(IDirect3DDevice9* dev,uint32_t program=0,int depthL
             auto candidate=revision;
             if (entry.primary!=primary || entry.offset!=stream0_off || entry.stride!=stream0_stride ||
                 entry.layout.Get()!=layout.Get() || entry.range!=range || !entry.matches(dev,candidate)) continue;
-            if (!candidate.matches(meshRevisions[entry.mesh-1])) break;
+            if (!entry.mesh || g_arena.get()->meshes[entry.mesh-1].ready!=2 ||
+                !candidate.matches(meshRevisions[entry.mesh-1])) break;
+            residency.touch(entry.mesh,g_stats.frame_index);
+            meshStreams[entry.mesh-1]=candidate.ticket;
             ++fastHits;
             if (!checkStatic) {
                 ib->Release(); vb0->Release();
@@ -853,6 +802,7 @@ uint32_t capture_mesh_if_new(IDirect3DDevice9* dev,uint32_t program=0,int depthL
     auto it=g_mesh_cache.find(key);
     if (repairable && it==g_mesh_cache.end()) it=g_mesh_cache.find(range.key(key));
     auto* cached=it==g_mesh_cache.end()?nullptr:&g_arena.get()->meshes[it->second-1];
+    if(cached) residency.touch(it->second,g_stats.frame_index);
     // A CPU-skinned NiMesh can be submitted to depth and color targets
     // with the very same streams in one frame. Its deferred commands all
     // reference the same arena entry. Never reuse it across animation ticks.
@@ -866,6 +816,7 @@ uint32_t capture_mesh_if_new(IDirect3DDevice9* dev,uint32_t program=0,int depthL
         }
     }
     auto remember=[&](UINT mesh) {
+        if (scenery) meshStreams[mesh-1]=revision.ticket;
         if (!scenery || !revision.complete || depthLayout>=0 || !layout || !binding.reusable(hose) || secondaryCount>4 ||
             (staticBasis && ts<0)) return;
         if (match) return;
@@ -1039,7 +990,8 @@ uint32_t capture_mesh_if_new(IDirect3DDevice9* dev,uint32_t program=0,int depthL
             if (memcmp(snapshot->data,ib_src,ibd.Size)) ++timings.sceneryErrors;
         }
         uint32_t aligned_vb=(packed_vb_bytes+15u)&~15u;
-        if (!g_arena.alloc_slice(aligned_vb+ibd.Size,vb_slice)) {
+        if (!residency.take(aligned_vb+ibd.Size,vb_slice) &&
+            !g_arena.alloc_slice(aligned_vb+ibd.Size,vb_slice)) {
             if (read) ib->Unlock();
             release_streams(); ib->Release(); vb0->Release(); return 0;
         }
@@ -1050,15 +1002,56 @@ uint32_t capture_mesh_if_new(IDirect3DDevice9* dev,uint32_t program=0,int depthL
     }
 
     auto* dst_verts = reinterpret_cast<float*>(g_arena.get()->data + vb_slice);
+    // A later pass can fall back to inline decoding for the same allocation.
+    if (cached) actorBatch.beforeWrite(dst_verts);
     const bool use_nrm = (ns >= 0 && nrm_off >= 0 && streams[ns].stride > 0);
     const bool use_uv  = (us >= 0 && uv_off >= 0 && streams[us].stride > 0);
     bool missingTangent=false;
     int32_t final_nrm_off = -1;
     int32_t final_uv_off  = -1;
 
-    if (actor && skin::pack_actor(dst_verts,vtx_count,packed_stride,streams,
+    if (cached) cached->_pad1=0;
+    const bool streamCandidate=(actor && !dynamic_ib && packed_stride==56 && iid && iid!=clothIndex) ||
+        (repairable && depthLayout<0 && packed_stride==72);
+    bool packet=false;
+#ifdef EM2DX_ALLY_TEST
+    static const bool comparePackets=GetFileAttributesW(L"qa-vertex-compare.flag")!=INVALID_FILE_ATTRIBUTES;
+    static thread_local std::vector<float> check;
+#else
+    constexpr bool comparePackets=false;
+#endif
+    if (streamCandidate && async_actor_allowed() && !checkStatic && scene::current_mesh(dev)) {
+        packet=vertex::encode(reinterpret_cast<uint8_t*>(dst_verts),vtx_count,actor,streams,
+            {{{ps,pos_off,unsigned(pos_type)},{ns,nrm_off,unsigned(nrm_type)},{us,uv_off,unsigned(uv_type)},
+              {cs,color_off,unsigned(color_type)},{ts,tangent.offset,unsigned(tangent.type)},
+              {actor?-1:second,uv2_off,unsigned(uv2_type)}}});
+        if (packet) {
+            ++(actor?actorPackets:staticPackets);
+#ifdef EM2DX_ALLY_TEST
+            if (comparePackets) {
+                check.resize(packed_vb_bytes/4);
+                if(!vertex::expand(reinterpret_cast<const uint8_t*>(dst_verts),packed_vb_bytes,packed_stride,check.data()))
+                    ++packetErrors;
+            }
+#endif
+        }
+    }
+    static const bool parallelActors=GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)>=4;
+    if (!packet && parallelActors && actor && cached && !dynamic_ib && packed_stride==56 &&
+        iid && iid!=clothIndex && !checkStatic && async_actor_allowed() &&
+        scene::current_mesh(dev) &&
+        actorBatch.submit(dst_verts,vtx_count,streams,reinterpret_cast<volatile LONG*>(&cached->update_seq),
             {ps,pos_off,pos_type},{ns,nrm_off,nrm_type},{us,uv_off,uv_type},
             {cs,color_off,unsigned(color_type)},{ts,tangent.offset,unsigned(tangent.type)})) {
+        release_streams();
+        ib->Release();
+        vb0->Release();
+        cached->_pad0=uint32_t(g_stats.frame_index);
+        return cached->mesh_id;
+    }
+    if ((packet && !comparePackets) || (actor && skin::pack_actor(dst_verts,vtx_count,packed_stride,streams,
+            {ps,pos_off,pos_type},{ns,nrm_off,nrm_type},{us,uv_off,uv_type},
+            {cs,color_off,unsigned(color_type)},{ts,tangent.offset,unsigned(tangent.type)}))) {
         final_nrm_off=12;
         final_uv_off=24;
     } else for (uint32_t i = 0; i < vtx_count; ++i) {
@@ -1137,6 +1130,14 @@ uint32_t capture_mesh_if_new(IDirect3DDevice9* dev,uint32_t program=0,int depthL
         }
     }
 
+#ifdef EM2DX_ALLY_TEST
+    if (packet && comparePackets) {
+        ++packetChecks;
+        if(memcmp(check.data(),dst_verts,packed_vb_bytes)) ++packetErrors;
+        packet=false;
+    }
+#endif
+    if (cached && packet) cached->_pad1=vertex::streamTag;
     if (actor && iid && iid==clothIndex && vtx_count==skin::ClothPose::count && packed_stride==56)
         cloth.updateBasis(dst_verts);
     release_streams();
@@ -1152,6 +1153,7 @@ uint32_t capture_mesh_if_new(IDirect3DDevice9* dev,uint32_t program=0,int depthL
     if (cached) {
         if (scenery) {
             meshRevisions[cached->mesh_id-1]=revision.complete?revision.latest:0;
+            meshStreams[cached->mesh_id-1]=revision.ticket;
             if (changed && binding.reusable(hose)) {
                 static unsigned samples=0;
                 if (samples++<24 || checkStatic)
@@ -1170,6 +1172,7 @@ uint32_t capture_mesh_if_new(IDirect3DDevice9* dev,uint32_t program=0,int depthL
     meshRevisions[idx]=revision.complete?revision.latest:0;
     e.ready = 1;
     e.mesh_id = mesh_id;
+    e._pad1=packet?vertex::streamTag:0;
     e.vb_stride = packed_stride;
     e.vb_bytes = packed_vb_bytes;
     e.ib_bytes = ibd.Size;
@@ -1187,6 +1190,8 @@ uint32_t capture_mesh_if_new(IDirect3DDevice9* dev,uint32_t program=0,int depthL
     InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_arena.get()->mesh_count), static_cast<LONG>(g_captured_meshes));
 
     g_mesh_cache.emplace(key, mesh_id);
+    residency.keys[idx]=key;
+    residency.touch(mesh_id,g_stats.frame_index);
     remember(mesh_id);
     if (g_captured_meshes <= 12 || (g_captured_meshes % 50) == 0) {
         log_line("ASSET_ARENA: captured mesh_id=%u vtx=%u ib=%uB(%s) pos=s%d+%d(t%u) nrm=s%d+%d(t%u->%d) uv=s%d+%d(t%u->%d)",
@@ -1295,9 +1300,9 @@ bool emission_tint(IDirect3DDevice9* dev,float* tint) {
 struct ShaderInfo {
     const char* fragment{};
     bool paired{},glass{},depthCandidate{},actionPrompt{};
-    // Hold the original while its address is a cache key. Recycled addresses
-    // must never inherit another material's compositor program.
-    Microsoft::WRL::ComPtr<IDirect3DPixelShader9> owner;
+    // Raw pointer kept alive by the cache entry's ComPtr while cached.
+    // Keeping ShaderInfo trivially copyable avoids AddRef/Release per draw.
+    IDirect3DPixelShader9* owner{};
     uint64_t pixelId{},fadeVS{},vcaVS{},kon1VS{};
     char name[72]{};
     bool supported{}, copy{}, auxiliary{}, composite{}, normal{}, specular{}, actorColor{}, inlineShells{};
@@ -1310,12 +1315,28 @@ struct ShaderInfo {
 
 // Accept the reference returned by GetPixelShader. Release it after lookup.
 ShaderInfo shader_info(IDirect3DPixelShader9* ps) {
-    static std::unordered_map<IDirect3DPixelShader9*,ShaderInfo> cache;
+    struct CachedShader {
+        Microsoft::WRL::ComPtr<IDirect3DPixelShader9> keep;
+        ShaderInfo info;
+    };
+    static std::unordered_map<IDirect3DPixelShader9*,CachedShader> cache;
+    static IDirect3DPixelShader9* lastPs=nullptr;
+    static const ShaderInfo* lastInfo=nullptr;
     if (!ps) return {};
-    if (cache.size()>=2048) cache.clear();
+    if (ps==lastPs && lastInfo) {
+        ps->Release();
+        return *lastInfo;
+    }
+    if (cache.size()>=2048) {
+        cache.clear();
+        lastPs=nullptr;
+        lastInfo=nullptr;
+    }
     auto [it,fresh] = cache.try_emplace(ps);
-    auto& info=it->second;
+    auto& entry=it->second;
+    auto& info=entry.info;
     if (fresh) {
+        entry.keep=ps;
         info.owner=ps;
         UINT n=0;
         if (SUCCEEDED(ps->GetFunction(nullptr,&n)) && n && n<1024*1024) {
@@ -1428,6 +1449,8 @@ ShaderInfo shader_info(IDirect3DPixelShader9* ps) {
             }
         }
     }
+    lastPs=ps;
+    lastInfo=&info;
     ps->Release();
     return info;
 }
@@ -1460,7 +1483,7 @@ struct DepthBinding {
 } depthBinding;
 bool compareDepth=false,disableDepthReuse=false,depthControl=false;
 bool compareReads=false,disableReads=false,readControl=false;
-bool compareHandoff=false,dualHandoff=false;
+bool compareHandoff=false,dualHandoff=true;
 unsigned handoffSlot=0;
 scene::DrawReadAudit readAudit;
 
@@ -1629,10 +1652,13 @@ bool returned=false;
 // Recycle only after a matching response. The helper has finished reading
 // this frame and its resources before we reuse any IDs or data slices.
 void recycle_arenas() {
+    actorBatch.drain();
     using namespace render_ipc;
+    if (auto* a=g_arena.get()) residency.collect(*a,g_mesh_cache,g_stats.frame_index);
     if (auto* a=g_arena.get(); a && (a->mesh_count>=kMaxMeshAssets-64 ||
             a->data_write_cursor>kAssetDataBytes-12*1024*1024)) {
         g_mesh_cache.clear();
+        residency.reset();
         clearStaticLookups();
         a->mesh_count=0;
         a->data_write_cursor=0;
@@ -1723,6 +1749,7 @@ uint32_t next_request() {
     return request_seq;
 }
 bool publish(IDirect3DDevice9* dev, uint64_t frame, UINT width, UINT height, bool request) {
+    actorBatch.drain();
     const uint32_t idx = (frame-1)%render_ipc::kRingSlots;
     auto* slot = writing ? writing : g_shm.begin_write(idx);
     if (!slot) return false;
@@ -1902,7 +1929,7 @@ struct CoverageProbe {
     }
     void mark(IDirect3DDevice9* dev, const ShaderInfo& shader,const render_ipc::SceneDrawCmd& dc, INT base,
               UINT first, UINT vertices, UINT index, UINT triangles) {
-        auto* original=shader.owner.Get();
+        auto* original=shader.owner;
         Microsoft::WRL::ComPtr<IDirect3DSurface9> rt,extra;
         D3DVIEWPORT9 viewport{};
         if (!original || FAILED(dev->GetRenderTarget(0,&rt)) || !rt ||
@@ -1960,6 +1987,10 @@ struct CoverageProbe {
         }
     }
 } coverage;
+
+static bool async_actor_allowed() {
+    return !coverage.active && !curveProbe.active() && !published && !coop::splitPass && worldGrounding;
+}
 
 // This driver's managed textures only support BGRA, while the staging
 // surface is RGBA. Work in four-pixel blocks and honor arbitrary row pitch.
@@ -2145,9 +2176,7 @@ void composite(IDirect3DDevice9* dev,IDirect3DSurface9* source) {
         auto awaitProducer=[&]() {
             Sample wait{timings.response};
             waited=true;
-            received=g_shm.await_response(request_seq,80);
-            if (!received && g_shm.live())
-                received=g_shm.await_response(request_seq,120);
+            received=g_shm.await_frame(request_seq,serial && !gpu.submitted)==render_ipc::ShmTransport::Reply::Ready;
             return received && serial && UINT(channel->gpu_reply)==request_seq;
         };
         if (serial) {
@@ -3522,7 +3551,7 @@ HRESULT STDMETHODCALLTYPE detour_dip(IDirect3DDevice9* dev, D3DPRIMITIVETYPE pri
                 g_frame_draws,activeFragment,unsigned(boundForge),w[12],w[13],w[14],c[0],c[1],c[2]);
         }
         const bool reuseDepth=!depthControl && shader.depthCandidate && activeFragment==shader.fragment &&
-            !replacedVS && depthBinding.matches(shader.owner.Get(),kernel);
+            !replacedVS && depthBinding.matches(shader.owner,kernel);
 #ifdef EM2DX_ALLY_TEST
         trace.setup=ticks();
 #endif
@@ -3553,7 +3582,7 @@ HRESULT STDMETHODCALLTYPE detour_dip(IDirect3DDevice9* dev, D3DPRIMITIVETYPE pri
 #endif
             if (boundForge) dev->SetPixelShaderConstantF(37,savedForge[0],5);
             if (pass_trace && forge) fprintf(pass_trace,"foundryResult draw=%u kernel=%s hr=%08x\n",g_frame_draws,activeFragment,hr);
-            if (!reuseDepth) dev->SetPixelShader(shader.owner.Get());
+            if (!reuseDepth) dev->SetPixelShader(shader.owner);
             if (replacedVS) dev->SetVertexShader(previousVS.Get());
             if (pane && glassCapture)
                 compare_frame(dev,pane.Get(),paneDesc,false,g_stats.frame_index,true,"em2dx-glass-after.bmp");
@@ -4006,6 +4035,12 @@ HRESULT STDMETHODCALLTYPE detour_dip(IDirect3DDevice9* dev, D3DPRIMITIVETYPE pri
         if (g_recorded_draws>beforeCapture && writing) {
             const auto& draw=writing->draws[beforeCapture];
             trace_projection(pass_trace,dev,g_frame_draws,draw);
+            Microsoft::WRL::ComPtr<IDirect3DVertexShader9> vertex;
+            if (SUCCEEDED(dev->GetVertexShader(&vertex)) && vertex)
+                fprintf(pass_trace,"pair draw=%u name=%s pixel=%016llx vertex=%016llx flags=%x mode=%g layer=%g alpha=%x tracked=%d\n",
+                    g_frame_draws,shader.name,shader.pixelId,scene::vertex_program(dev,vertex.Get()),
+                    draw.surface.shader_flags,draw.surface.harmonics[7][2],draw.surface.harmonics[7][1],
+                    draw.surface.alpha_flags,trackedScenery(draw.mesh_hash));
             if (shader.prop>=0)
                 fprintf(pass_trace,"prop draw=%u variant=%d mode=%u lights=%u camera=%u opacity=%.4f\n",
                     g_frame_draws,shader.prop,draw.surface.vertex_mode,draw.surface.light_count,draw.camera.flags,
@@ -4022,15 +4057,20 @@ HRESULT STDMETHODCALLTYPE detour_dip(IDirect3DDevice9* dev, D3DPRIMITIVETYPE pri
     // every depth, alpha, stencil, masked, blend and offscreen draw.
     // Only hand over this pass if every vertex stream is tracked. A managed
     // stream can carry morph output even with no D3DUSAGE_DYNAMIC flag.
-    if (writing && g_recorded_draws>beforeCapture && staticColor.eligible(writing->draws[beforeCapture],shader.pixelId) &&
-        trackedScenery(writing->draws[beforeCapture].mesh_hash) &&
-        paired_scene_vertex(dev,scene::staticVertexFor(shader.pixelId))) {
+    const bool canSkipDraw=writing && g_recorded_draws>beforeCapture &&
+        ((staticColor.eligible(writing->draws[beforeCapture],shader.pixelId) &&
+          trackedScenery(writing->draws[beforeCapture].mesh_hash) &&
+          paired_scene_vertex(dev,scene::staticVertexFor(shader.pixelId))) ||
+         (!coverage.active && !shader.auxiliary && !shader.inlineShells && !shader.transition &&
+          staticColor.eligibleOpaque(writing->draws[beforeCapture])));
+    if (canSkipDraw) {
         DWORD stencil=1;
         Microsoft::WRL::ComPtr<IDirect3DSurface9> extra;
         if (SUCCEEDED(dev->GetRenderState(D3DRS_STENCILENABLE,&stencil)) && !stencil &&
             !firstAlpha.again(dev,!readControl && !coverage.active,audit,true) &&
             dev->GetRenderTarget(1,&extra)==D3DERR_NOTFOUND) {
             ++staticColor.owned;
+            staticColor.lastOwnedProgram=shader.pixelId;
             if (pass_trace) fprintf(pass_trace,"staticColor draw=%u owner=world\n",g_frame_draws);
             return D3D_OK;
         }
@@ -4245,7 +4285,7 @@ HRESULT STDMETHODCALLTYPE detour_present(IDirect3DDevice9* dev, const RECT* src,
     // six quads at over 1,000 FPS. Leave time for the loader to advance.
     const bool title=ui::titleLoaded.load(std::memory_order_relaxed);
     if(!prepared && !title && translated && !twinTest() &&
-       g_frame_draws==6 && g_frame_tris==12 && !g_recorded_draws) Sleep(4);
+       g_frame_draws<=12 && g_frame_tris<=64 && !g_recorded_draws) Sleep(4);
     if(!prepared && (title || g_frame_tris>1000)) {
         prepared=true;
         if(auto mod=GetModuleHandleW(L"d3d9.dll")) {
@@ -4282,9 +4322,17 @@ HRESULT STDMETHODCALLTYPE detour_present(IDirect3DDevice9* dev, const RECT* src,
     timings.total+=g_stats.last_dt_ms;
     if (++timings.frames==120 && g_qpc_freq.QuadPart) {
         FrameReport report;
+        if ((actorPackets || staticPackets) && !((g_stats.frame_index+1)%600))
+            log_line("NI_PACKET: actor=%u static=%u checked=%u errors=%u",actorPackets,staticPackets,packetChecks,packetErrors);
+        if (actorBatch.submitted && !((g_stats.frame_index+1)%600))
+            log_line("NI_ACTOR_BATCH: submitted=%u inline=%u",actorBatch.submitted,actorBatch.inlineJobs);
+        if (g_arena.get() && !((g_stats.frame_index+1)%600))
+            log_line("NI_MESH_SPACE: cursor=%u available=%u reused=%u",g_arena.get()->data_write_cursor,
+                     residency.available,residency.reused);
         double ms=1000.0/(timings.frames*g_qpc_freq.QuadPart);
-        if (!((g_stats.frame_index+1)%600)) log_line("NI_PIPELINES: served=%u warmed=%u new=%u rejected=%u",
-            nativePipelines.served.load(),nativePipelines.hits.load(),nativePipelines.added.load(),nativePipelines.rejected.load());
+        if (!((g_stats.frame_index+1)%600)) log_line("NI_PIPELINES: served=%u warmed=%u new=%u rejected=%u cache=%u slow=%u longest_us=%u",
+            nativePipelines.served.load(),nativePipelines.hits.load(),nativePipelines.added.load(),nativePipelines.rejected.load(),
+            nativePipelines.cacheSlot,nativePipelines.slowBuilds.load(),nativePipelines.longestUs.load());
         log_line("NI_COST: frames=%u bound=%u avg_ms=%.2f mesh=%.2f shadow=%.2f helper=%.2f upload=%.2f",
             timings.frames,timings.binds,timings.total/timings.frames,timings.mesh*ms,
             timings.shadow*ms,timings.response*ms,timings.upload*ms);
@@ -4535,7 +4583,7 @@ HRESULT STDMETHODCALLTYPE detour_present(IDirect3DDevice9* dev, const RECT* src,
         disableReads=probes && GetFileAttributesW(L"em2dx_reads_control.flag")!=INVALID_FILE_ATTRIBUTES;
     }
     depthControl=scene::depthControlBlock(pacing_sample,compareDepth,disableDepthReuse);
-    dualHandoff=compareHandoff && pacing_sample && (block==1 || block==2);
+    dualHandoff=compareHandoff?(pacing_sample && (block==1 || block==2)):true;
     readControl=disableReads || (compareReads && pacing_sample && (block==1 || block==2));
     // A same-frame reference needs the full original color target.
     if (probes && worldGrounding && !((g_stats.frame_index+1)%30) &&
@@ -4590,6 +4638,8 @@ HRESULT STDMETHODCALLTYPE detour_present(IDirect3DDevice9* dev, const RECT* src,
     fluidFrame[coop::fluidPane]=g_stats.frame_index;
     coop::fluidPane=0;
     batch.clear();
+    g_frame_tex_cache.clear();
+    g_frame_ib_cache.clear();
     g_frame_draws = 0;
     g_recorded_draws = 0;
     g_frame_tris = 0;
@@ -4599,8 +4649,9 @@ HRESULT STDMETHODCALLTYPE detour_present(IDirect3DDevice9* dev, const RECT* src,
     if (incomplete) return dev->TestCooperativeLevel();
     auto orig = g_hook_present.original<Present_t>();
     const HRESULT hr=orig ? orig(dev, src, dst, hwnd, dirty) : D3D_OK;
-    if(hr==S_OK && worldGrounding && !coop::splitPass && !dualHandoff && handoffs[0].owner==dev)
-        handoffs[0].gpu->acquireNext();
+    const unsigned nextSlot=dualHandoff?(handoffSlot^1u):0u;
+    if(hr==S_OK && worldGrounding && !coop::splitPass && handoffs[nextSlot].owner==dev)
+        handoffs[nextSlot].gpu->acquireNext();
     return hr;
 }
 
@@ -4694,9 +4745,12 @@ bool install_dx9_bridge() {
     if (nativeFixture) {
         auto name=L"Local\\EM2DX_Twin_"+std::to_wstring(GetCurrentProcessId());
         g_stats.shm_connected=g_shm.create_or_open(name.c_str());
-    } else g_stats.shm_connected = g_shm.create_or_open();
-    bool arena_ok = !nativeFixture && g_arena.open_or_create();
-    bool tex_ok = !nativeFixture && g_tex_arena.open_or_create();
+    } else g_stats.shm_connected = g_shm.create_or_open(
+        render_ipc::sessionName(render_ipc::kShmName,GetCurrentProcessId()).c_str());
+    bool arena_ok = !nativeFixture && g_arena.open_or_create(
+        render_ipc::sessionName(render_ipc::kAssetArenaName,GetCurrentProcessId()).c_str(),true);
+    bool tex_ok = !nativeFixture && g_tex_arena.open_or_create(
+        render_ipc::sessionName(render_ipc::kTexArenaName,GetCurrentProcessId()).c_str(),true);
     log_line("ASSET_ARENA: open=%d (%u MB) TEX_ARENA: open=%d (%u MB)",
              arena_ok ? 1 : 0, render_ipc::kAssetDataBytes / (1024 * 1024),
              tex_ok ? 1 : 0, render_ipc::kTexDataBytes / (1024 * 1024));
@@ -4722,6 +4776,7 @@ void uninstall_dx9_bridge() {
     for(auto& slot:handoffs) slot.gpu->releasePlanes();
     liveHelper.close();
     skin::traceWrites.store(false,std::memory_order_relaxed);
+    actorBatch.close();
     curveProbe.close();
     clothProbe.close();
     scene::VisibilityProbe::worldView(nullptr);
@@ -4743,6 +4798,7 @@ void uninstall_dx9_bridge() {
     clearStaticLookups();
     g_tex_cache.clear();
     g_captured_meshes = 0;
+    residency.reset();
     g_captured_texs = 0;
     g_device_hooked = false;
 }

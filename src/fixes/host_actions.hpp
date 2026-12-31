@@ -104,10 +104,20 @@ public:
         for (unsigned i=0;i<count;++i) if (bindings[i].action==Use) return bindings[i].key;
         return 0;
     }
-    template<class Down> void merge(net::Pad& pad,Down down,bool driving=false) const {
+    template<class Down> void merge(net::Pad& pad,Down down,bool driving=false,bool hacking=false) const {
+        if (hacking && !driving) {
+            const int x=int(down(VK_RIGHT))-int(down(VK_LEFT));
+            const int y=int(down(VK_UP))-int(down(VK_DOWN));
+            if (x || y) {
+                const int speed=x && y?23170:32767;
+                pad.rx=int16_t(x*speed);pad.ry=int16_t(y*speed);
+            }
+        }
         bool held[Count]{};
         for (unsigned i=0;i<count;++i) {
             const auto& b=bindings[i];
+            // Steam binds arrows to movement too. Don't rotate both dials.
+            if (hacking && !driving && b.key>=VK_LEFT && b.key<=VK_DOWN) continue;
             if ((b.action>=DriveForward)==driving && down(b.key)) held[b.action]=true;
         }
         const unsigned base=driving?DriveForward:Forward;

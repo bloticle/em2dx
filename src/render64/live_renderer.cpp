@@ -1,4 +1,5 @@
 #include "world_shader.hpp"
+#include "vertex_packet.hpp"
 #include "caster_index.hpp"
 #include "../ui/visual_options.hpp"
 #include "surface_bindings.hpp"
@@ -18,7 +19,6 @@
 #include <cstring>
 #include <string>
 #include <thread>
-#include <future>
 #include <condition_variable>
 #include <mutex>
 #include <cstdarg>
@@ -159,7 +159,7 @@ using bindings::SceneryLights;
 
 namespace {
 
-constexpr UINT sunSize=1536;
+constexpr UINT sunSize=2048;
 constexpr UINT sunIndex=3*(3+render_ipc::kMaxTexAssets);
 using namespace bindings;
 
@@ -191,9 +191,19 @@ static void stabilize_key(WorldLighting& scene,BounceHistory& history) {
     history.sceneTick=now;
 }
 
+static bool is_enclosed_level(const art::Location* loc) {
+    if (!loc) return false;
+    const auto n=loc->name;
+    return n=="yensidslab" || n=="meanstreetsutilidors" || n=="rbc_falls" ||
+           n=="trt_traintunnels" || n=="lmr_maddoctorattic" || n=="ftl_blotworxdragon" ||
+           n.rfind("transition_",0)==0;
+}
+
 static WorldLighting gather_lights(std::span<const render_ipc::SceneDrawCmd> draws,
                                     const std::unordered_map<uint32_t,UploadedMesh>& meshes,const std::unordered_map<uint32_t,UploadedTex>& textures,BounceHistory* history,LightSelection& selection,bool reverseOrder,
-                                    RoomHistory* memory,double now,bool suppressLamp) {
+                                    RoomHistory* memory,double now,bool suppressLamp,
+                                    std::vector<bindings::WorldCrystals::Gem>* overflow=nullptr,
+                                    const art::Location* location=nullptr) {
     WorldLighting result{};
     if (draws.empty()) return result;
     const auto& view=draws.front().camera;
@@ -209,6 +219,9 @@ static WorldLighting gather_lights(std::span<const render_ipc::SceneDrawCmd> dra
     }
     auto& sun=result.sources[0];
     selection.clear();
+    bool hasRealSun=false;
+    std::vector<WorldEmitter> allLocals;
+    if (overflow) allLocals.reserve(32);
     unsigned panes=0;
     RoomHistory observed{};
     auto add=[&](WorldEmitter e) {
@@ -220,13 +233,17 @@ static WorldLighting gather_lights(std::span<const render_ipc::SceneDrawCmd> dra
             return;
         }
         if (v.w==3) {
-            if (v.x*v.x+v.y*v.y+v.z*v.z>.00001f) selection.offer(e,power);
+            if (v.x*v.x+v.y*v.y+v.z*v.z>.00001f) {
+                hasRealSun=true;
+                selection.offer(e,power);
+            }
             return;
         }
         if (v.w!=2 && v.w!=4 && v.w!=5 && v.w!=6) return;
         float dx=v.x-view.camera_pos[0],dy=v.y-view.camera_pos[1],dz=v.z-view.camera_pos[2];
         float score=power/(1+.0025f*(dx*dx+dy*dy+dz*dz));
         selection.offer(e,score);
+        if (overflow) allLocals.push_back(e);
     };
     // Replay mode 8 reverses collection only. Camera selection, uploads,
     // shadow casters and the color pass keep the original submission order.
@@ -326,6 +343,42 @@ static WorldLighting gather_lights(std::span<const render_ipc::SceneDrawCmd> dra
         return std::tie(a.center.x,a.center.y,a.center.z)<std::tie(b.center.x,b.center.y,b.center.z);
     });
     selection.resolve(result);
+    // Enclosed/underground rooms with no NiDirectionalLight get ZERO fake sun.
+    // Outdoor levels without a runtime NiDirectionalLight on static scenery keep
+    // an angled directional sun strictly gated by skyAccess (energy.w = 1) so
+    // walking under roofs or into shops still shuts off sunlight cleanly.
+    if (!hasRealSun) {
+        if (is_enclosed_level(location)) {
+            result.sources[0].energy={0.f,0.f,0.f,0.f};
+        } else {
+            XMFLOAT3 tint{1.f,.92f,.80f};
+            if (location) {
+                auto ch=[](uint32_t v){ float f=(v&255u)/255.f; return f*f; };
+                tint={ch(location->key>>16),ch(location->key>>8),ch(location->key)};
+                const float peak=(std::max)({tint.x,tint.y,tint.z,0.001f});
+                tint={tint.x/peak,tint.y/peak,tint.z/peak};
+            }
+            result.sources[0].energy={tint.x*.82f,tint.y*.82f,tint.z*.82f,1.f};
+        }
+    }
+    if (overflow && !allLocals.empty()) {
+        for (const auto& e:allLocals) {
+            bool chosen=false;
+            for (unsigned i=1;i<8;++i) {
+                const auto& s=result.sources[i];
+                if (!s.vector.w) break;
+                const float dx=e.vector.x-s.vector.x, dy=e.vector.y-s.vector.y, dz=e.vector.z-s.vector.z;
+                if (dx*dx+dy*dy+dz*dz<.25f) { chosen=true; break; }
+            }
+            if (chosen) continue;
+            const float peak=(std::max)({e.energy.x,e.energy.y,e.energy.z,0.001f});
+            const float scale=peak>1.6f?(1.6f/peak):1.f;
+            const float range=std::clamp(10.f+3.0f*sqrtf(peak),9.f,22.f);
+            const float core=std::clamp(.50f+.20f*sqrtf(peak),.45f,1.35f);
+            overflow->push_back({{e.vector.x,e.vector.y,e.vector.z,range},
+                                 {e.energy.x*scale,e.energy.y*scale,e.energy.z*scale,core}});
+        }
+    }
     if (history) stabilize_key(result,*history);
     // Quantize the light-space origin so a camera pan cannot slide the
     // shadow texels across static geometry. Keep the basis independent of yaw.
@@ -333,7 +386,7 @@ static WorldLighting gather_lights(std::span<const render_ipc::SceneDrawCmd> dra
     auto up=fabsf(XMVectorGetY(dir))>.96f?XMVectorSet(0,0,1,0):XMVectorSet(0,1,0,0);
     auto basis=XMMatrixLookToLH(XMVectorZero(),XMVectorNegate(dir),up);
     auto center=XMVector3TransformCoord(XMLoadFloat4(&result.eye),basis);
-    constexpr float span=42, pitch=span/sunSize;
+    constexpr float span=80, pitch=span/sunSize;
     auto snapped=XMVectorScale(XMVectorRound(XMVectorScale(center,1/pitch)),pitch);
     auto translation=XMMatrixTranslation(-XMVectorGetX(snapped),-XMVectorGetY(snapped),160-XMVectorGetZ(center));
     XMStoreFloat4x4(&result.lightClip,XMMatrixTranspose(basis*translation*XMMatrixOrthographicLH(span,span,0,320)));
@@ -428,10 +481,18 @@ bool LiveRenderer::init(ID3D12Device* device, ID3D12CommandQueue* queue,
         queue_=queue;
         D3D12_FEATURE_DATA_ARCHITECTURE arch{};
         discrete_=SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE,&arch,sizeof(arch))) && !arch.UMA;
-        if (discrete_) {
+        {
             ComPtr<IDXGIFactory4> factory;
-            if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
-                factory->EnumAdapterByLuid(device->GetAdapterLuid(),IID_PPV_ARGS(&memoryAdapter_));
+            ComPtr<IDXGIAdapter3> adapter;
+            if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
+                SUCCEEDED(factory->EnumAdapterByLuid(device->GetAdapterLuid(),IID_PPV_ARGS(&adapter)))) {
+                DXGI_ADAPTER_DESC1 desc{};
+                if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId==0x8086 && anisotropy_==1) {
+                    anisotropy_=2;
+                    printf("EM2DX Intel D3D12 workaround: upgrading Trilinear filtering to 2x Anisotropic\n");
+                }
+                if (discrete_) memoryAdapter_=std::move(adapter);
+            }
         }
         queue_failed_=false;
         startup_error_=E_FAIL;
@@ -479,8 +540,19 @@ void LiveRenderer::shutdown() {
         cb_upload_->Unmap(0, nullptr);
         cb_mapped_ = nullptr;
     }
+    if (textureJob_.work) {
+        WaitForThreadpoolWorkCallbacks(textureJob_.work,TRUE);
+        CloseThreadpoolWork(textureJob_.work);
+        textureJob_={};
+    }
+    if (preparation_.work) {
+        WaitForThreadpoolWorkCallbacks(preparation_.work,TRUE);
+        CloseThreadpoolWork(preparation_.work);
+        preparation_={};
+    }
+    depthSignature_.Reset();
     cb_upload_.Reset();
-    meshes_.clear();
+    meshes_.clear(); decoded_.reset();
     memoryAdapter_.Reset();
     nextReserve_=0;
     geometryPages_.clear();
@@ -518,7 +590,7 @@ void LiveRenderer::shutdown() {
     cmd_list_.Reset();
     for (auto& a : cmd_allocs_) a.Reset();
     depth_target_.Reset();
-    scene_rt_.Reset(); composite_rt_.Reset(); reflection_rt_.Reset();
+    scene_rt_.Reset(); composite_rt_.Reset(); refract_rt_.Reset(); reflection_rt_.Reset();
     bloom_a_.Reset(); bloomMask_.Reset();
     bloom_b_.Reset();
     pp_rtv_heap_.Reset();
@@ -775,6 +847,7 @@ bool LiveRenderer::create_pipelines(ID3DBlob* vs_blob, ID3DBlob* ps_blob, DXGI_F
     drops.DepthStencilState.DepthEnable=TRUE;
     drops.DepthStencilState.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ZERO;
     drops.BlendState.RenderTarget[0].RenderTargetWriteMask=7;
+    drops.RTVFormats[0]=DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (!startup_ok(device_->CreateGraphicsPipelineState(&drops,IID_PPV_ARGS(&pso_drops_)),"pso_drops")) return false;
     auto sun=retail_desc_;
     sun.VS={sunVS->GetBufferPointer(),sunVS->GetBufferSize()};
@@ -885,10 +958,12 @@ bool LiveRenderer::create_pipelines(ID3DBlob* vs_blob, ID3DBlob* ps_blob, DXGI_F
             compileStage("BloomBlurPS","ps_5_0",&bl_ps) &&
             compileStage("BloomCompositePS","ps_5_0",&cp_ps)) {
             D3D12_GRAPHICS_PIPELINE_STATE_DESC pp_desc = sky_desc;
+            pp_desc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
             pp_desc.PS = {ex_ps->GetBufferPointer(), ex_ps->GetBufferSize()};
             if (!startup_ok(device_->CreateGraphicsPipelineState(&pp_desc, IID_PPV_ARGS(&pso_bloom_extract_)),"pso_bloom_extract")) return false;
             pp_desc.PS = {bl_ps->GetBufferPointer(), bl_ps->GetBufferSize()};
             if (!startup_ok(device_->CreateGraphicsPipelineState(&pp_desc, IID_PPV_ARGS(&pso_bloom_blur_)),"pso_bloom_blur")) return false;
+            pp_desc.RTVFormats[0] = rtv_format;
             pp_desc.PS = {cp_ps->GetBufferPointer(), cp_ps->GetBufferSize()};
             if (!startup_ok(device_->CreateGraphicsPipelineState(&pp_desc, IID_PPV_ARGS(&pso_bloom_composite_)),"pso_bloom_composite")) return false;
             ComPtr<ID3DBlob> resolvePS;
@@ -1065,6 +1140,18 @@ bool LiveRenderer::create_cb_buffer() {
     cb_slot_stride_ = sizeof(DrawCBData);
     // Slot 0 = shared FrameCB; next kMaxLiveDraws = per-draw DrawCB; next kMaxLiveDraws = per-draw FrameCB (camera per submission); final 2 = bloom blur CBs.
     cb_per_frame_bytes_ = static_cast<UINT64>(1 + 2 * kMaxLiveDraws + 3) * cb_slot_stride_ + worldLightBytes; // Shared scene lights at b2.
+    // Only opaque depth writes can be reordered. Each command carries the
+    // actual mesh buffers and per-source camera and object constants.
+    static_assert(offsetof(DepthCommand,draw)==48 && depthBytes%256==0);
+    D3D12_INDIRECT_ARGUMENT_DESC args[5]{};
+    args[0].Type=args[1].Type=D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW;
+    args[1].ConstantBufferView.RootParameterIndex=1;
+    args[2].Type=D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW;
+    args[3].Type=D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW;
+    args[4].Type=D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+    D3D12_COMMAND_SIGNATURE_DESC desc{sizeof(DepthCommand),5,args,0};
+    if (SUCCEEDED(device_->CreateCommandSignature(&desc,root_sig_.Get(),IID_PPV_ARGS(&depthSignature_))))
+        cb_per_frame_bytes_+=depthBytes;
     UINT64 total = cb_per_frame_bytes_ * kMaxFrameBuffers;
     if (!startup_ok(create_upload_buffer(device_,total,cb_upload_),"constant buffer",total)) return false;
     return startup_ok(cb_upload_->Map(0,nullptr,reinterpret_cast<void**>(&cb_mapped_)),"map constants",total) && cb_mapped_;
@@ -1074,7 +1161,7 @@ bool LiveRenderer::create_depth_target(UINT width, UINT height) {
     if (depth_target_ && depth_w_ == width && depth_h_ == height)
         return create_bloom_targets(width,height);
     depth_target_.Reset();
-    scene_rt_.Reset(); composite_rt_.Reset(); reflection_rt_.Reset();
+    scene_rt_.Reset(); composite_rt_.Reset(); refract_rt_.Reset(); reflection_rt_.Reset();
     bloom_a_.Reset(); bloomMask_.Reset();
     bloom_b_.Reset();
     pp_rtv_heap_.Reset();
@@ -1128,8 +1215,8 @@ bool LiveRenderer::create_depth_target(UINT width, UINT height) {
 
 bool LiveRenderer::create_bloom_targets(UINT width, UINT height) {
     if (width == 0 || height == 0) return false;
-    if (scene_rt_ && composite_rt_ && reflection_rt_ && bloom_a_ && bloom_b_ && bloom_w_ == width && bloom_h_ == height) return true;
-    scene_rt_.Reset(); composite_rt_.Reset(); reflection_rt_.Reset();
+    if (scene_rt_ && refract_rt_ && composite_rt_ && reflection_rt_ && bloom_a_ && bloom_b_ && bloom_w_ == width && bloom_h_ == height) return true;
+    scene_rt_.Reset(); composite_rt_.Reset(); refract_rt_.Reset(); reflection_rt_.Reset();
     bloom_a_.Reset(); bloomMask_.Reset();
     bloom_b_.Reset();
 
@@ -1161,10 +1248,11 @@ bool LiveRenderer::create_bloom_targets(UINT width, UINT height) {
                                                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &cv,
                                                           IID_PPV_ARGS(&out)));
     };
-    const UINT bw = (width / 2 > 0) ? (width / 2) : 1;
-    const UINT bh = (height / 2 > 0) ? (height / 2) : 1;
-    if (!make_rt(width, height, scene_rt_) || !make_rt(width,height,composite_rt_) || !make_rt(width,height,reflection_rt_,DXGI_FORMAT_R10G10B10A2_UNORM) || !make_rt(bw, bh, bloom_a_) || !make_rt(bw, bh, bloom_b_)) {
-        scene_rt_.Reset(); composite_rt_.Reset(); reflection_rt_.Reset(); bloom_a_.Reset(); bloomMask_.Reset(); bloom_b_.Reset();
+    const UINT bw = (width / 4 > 0) ? (width / 4) : 1;
+    const UINT bh = (height / 4 > 0) ? (height / 4) : 1;
+    constexpr DXGI_FORMAT kHdrFmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (!make_rt(width, height, scene_rt_, kHdrFmt) || !make_rt(width,height,refract_rt_,kHdrFmt) || !make_rt(width,height,composite_rt_) || !make_rt(width,height,reflection_rt_,DXGI_FORMAT_R10G10B10A2_UNORM) || !make_rt(bw, bh, bloom_a_, kHdrFmt) || !make_rt(bw, bh, bloom_b_, kHdrFmt)) {
+        scene_rt_.Reset(); composite_rt_.Reset(); refract_rt_.Reset(); reflection_rt_.Reset(); bloom_a_.Reset(); bloomMask_.Reset(); bloom_b_.Reset();
         return false;
     }
 
@@ -1176,7 +1264,7 @@ bool LiveRenderer::create_bloom_targets(UINT width, UINT height) {
     device_->CreateRenderTargetView(composite_rt_.Get(), nullptr, rh);
 
     D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
-    sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sv.Format = kHdrFmt;
     sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     sv.Texture2D.MipLevels = 1;
@@ -1203,9 +1291,10 @@ bool LiveRenderer::create_bloom_targets(UINT width, UINT height) {
         sh.ptr+=srv_inc_;
         device_->CreateShaderResourceView(bloomMask_.Get(),nullptr,sh);
     }
+    sv.Format = kHdrFmt;
     auto refract=srv_heap_->GetCPUDescriptorHandleForHeapStart();
     refract.ptr+=(sunIndex+7)*srv_inc_;
-    device_->CreateShaderResourceView(composite_rt_.Get(), &sv, refract);
+    device_->CreateShaderResourceView(refract_rt_.Get(), &sv, refract);
 
     bloom_w_ = width;
     bloom_h_ = height;
@@ -1339,7 +1428,8 @@ bool LiveRenderer::upload_mesh_entry(const em2dx::render_ipc::MeshAssetEntry& e,
     const UINT idx_count = e.ib_bytes / idx_stride;
     if (vtx_count == 0 || idx_count < 3) return false;
 
-    const uint8_t* vb_src = arena_data + e.vb_data_offset;
+    const uint8_t* vb_src = vertex_source(e,arena_data);
+    if(!vb_src) return false;
     const uint8_t* ib_src = arena_data + e.ib_data_offset;
 
     UploadedMesh m{};
@@ -1528,6 +1618,64 @@ static bool needs_secondary_frame(const render_ipc::SceneSurface& s) {
         s.harmonics[7][0]==1 && s.harmonics[7][1];
 }
 
+void LiveRenderer::Decoded::run() {
+    if (!vertex::expand(src,bytes,stride,vertices.data())) revision=0;
+    done=true;
+}
+void CALLBACK LiveRenderer::Decoded::callback(PTP_CALLBACK_INSTANCE,void* ctx,PTP_WORK) {
+    static_cast<Decoded*>(ctx)->run();
+}
+const uint8_t* LiveRenderer::vertex_source(const render_ipc::MeshAssetEntry& e,const uint8_t* data) const {
+    if(uint64_t(e.vb_data_offset)+e.vb_bytes>render_ipc::kAssetDataBytes) return nullptr;
+    if(e._pad1!=vertex::streamTag) return data+e.vb_data_offset;
+    if(!decoded_ || !e.mesh_id || e.mesh_id>render_ipc::kMaxMeshAssets) return nullptr;
+    const auto& job=decoded_[e.mesh_id-1];
+    if(!job.revision || job.revision!=e.update_seq ||
+       job.bytes!=e.vb_bytes || job.stride!=e.vb_stride) return nullptr;
+    return reinterpret_cast<const uint8_t*>(job.vertices.data());
+}
+void LiveRenderer::prepare_vertices(const render_ipc::AssetArena& arena,UINT count) {
+    // Decode each changed stream once for all depth, color and lighting passes.
+    // Finish all allocations before submitting jobs. The producer may reuse
+    // the shared source immediately after the frame response.
+    Decoded* jobs[render_ipc::kMaxMeshAssets];
+    unsigned n=0;
+    std::bitset<render_ipc::kMaxMeshAssets> seen;
+    for(const auto& draw:latest_frame_.draws) {
+        if(!draw.mesh_hash || draw.mesh_hash>count) continue;
+        const auto i=UINT(draw.mesh_hash)-1;
+        const auto& e=arena.meshes[i];
+        if(e._pad1!=vertex::streamTag || seen[i] || e.ready!=2 || e.mesh_id!=i+1 ||
+           !e.update_seq || !e.vb_bytes || e.vb_bytes%4 ||
+           uint64_t(e.vb_data_offset)+e.vb_bytes>render_ipc::kAssetDataBytes) continue;
+        seen.set(i);
+        if(!decoded_) decoded_=std::make_unique<Decoded[]>(render_ipc::kMaxMeshAssets);
+        auto& job=decoded_[i];
+        if(job.revision==e.update_seq) continue;
+        job.vertices.resize(e.vb_bytes/4);
+        job.src=arena.data+e.vb_data_offset;
+        job.bytes=e.vb_bytes;
+        job.stride=e.vb_stride;
+        job.revision=e.update_seq;
+        job.done=false;
+        jobs[n++]=&job;
+    }
+    static const bool parallel=GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)>=4;
+    for(unsigned i=0;i<n;++i) {
+        auto& job=*jobs[i];
+        if(parallel && i+1<n && job.bytes>=32768) {
+            if(!job.work) job.work=CreateThreadpoolWork(Decoded::callback,&job,nullptr);
+            if(job.work) { SubmitThreadpoolWork(job.work); continue; }
+        }
+        job.run();
+    }
+    for(unsigned i=0;i<n;++i) {
+        auto& job=*jobs[i];
+        if(job.work) WaitForThreadpoolWorkCallbacks(job.work,TRUE);
+        if(!job.done) job.run();
+        job.src=nullptr;
+    }
+}
 UINT LiveRenderer::sync_arena(em2dx::render_ipc::AssetArenaHandle& arena, UINT max_new_per_call) {
     if (!arena.is_open()) return 0;
     auto* a = arena.get();
@@ -1536,6 +1684,7 @@ UINT LiveRenderer::sync_arena(em2dx::render_ipc::AssetArenaHandle& arena, UINT m
     if (count > em2dx::render_ipc::kMaxMeshAssets) count = em2dx::render_ipc::kMaxMeshAssets;
 
     UINT uploaded = 0;
+    prepare_vertices(*a,count);
     // Only touch referenced entries. Walking the full arena costs more on
     // every level transition and stalls startup when a helper reattaches.
     bool seen[em2dx::render_ipc::kMaxMeshAssets]{};
@@ -1547,7 +1696,7 @@ UINT LiveRenderer::sync_arena(em2dx::render_ipc::AssetArenaHandle& arena, UINT m
         if (max_new_per_call > 0 && uploaded >= max_new_per_call) break;
         const auto& e = a->meshes[i];
         LONG ready = InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(const_cast<uint32_t*>(&e.ready)), 0, 0);
-        if (ready != 2 || e.mesh_id == 0) continue;
+        if (ready != 2 || e.mesh_id != i+1 || !vertex_source(e,a->data)) continue;
         auto it = meshes_.find(e.mesh_id);
         if (it != meshes_.end()) {
             // Another draw (even within this frame) may reuse the same IB
@@ -1559,7 +1708,7 @@ UINT LiveRenderer::sync_arena(em2dx::render_ipc::AssetArenaHandle& arena, UINT m
                 uint8_t* cpu=nullptr;
                 D3D12_GPU_VIRTUAL_ADDRESS gpu{};
                 if (!reserve_geometry(e.vb_bytes,cpu,gpu,!(e.flags&7),&cached.uploadVB)) continue;
-                copy_static_stream(cpu,a->data+e.vb_data_offset,e.vb_bytes,cached.repairedNormals);
+                copy_static_stream(cpu,vertex_source(e,a->data),e.vb_bytes,cached.repairedNormals);
                 cached.vertices=cpu;
                 // Only the vertex range moved. The old index range is not
                 // contiguous with it, so a later morph must reserve both.
@@ -1602,9 +1751,9 @@ UINT LiveRenderer::sync_arena(em2dx::render_ipc::AssetArenaHandle& arena, UINT m
                         memcpy(mesh.indices,a->data+e.ib_data_offset,e.ib_bytes);
                         mesh.ibv.BufferLocation=mesh.uploadIB;
                     }
-                    memcpy(mesh.vertices,a->data+e.vb_data_offset,e.vb_bytes);
+                    memcpy(mesh.vertices,vertex_source(e,a->data),e.vb_bytes);
                     mesh.vbv.BufferLocation=mesh.uploadVB;
-                    ink::capture(mesh.inkRoots,a->data+e.vb_data_offset,e.vb_stride,count_v,mesh.index_count,mesh.inkSurface);
+                    ink::capture(mesh.inkRoots,vertex_source(e,a->data),e.vb_stride,count_v,mesh.index_count,mesh.inkSurface);
                     mesh.layers.clear();
                     mesh.repairedNormals.clear();
                     mesh.fieldRanges={};
@@ -1629,14 +1778,14 @@ UINT LiveRenderer::sync_arena(em2dx::render_ipc::AssetArenaHandle& arena, UINT m
         if (it==meshes_.end()) continue;
         auto& mesh=it->second;
         const auto& e=a->meshes[dc.mesh_hash-1];
-        if (e.ready!=2 || e.mesh_id!=dc.mesh_hash ||
+        if (e.ready!=2 || e.mesh_id!=dc.mesh_hash || !vertex_source(e,a->data) ||
             uint64_t(e.vb_data_offset)+e.vb_bytes>render_ipc::kAssetDataBytes ||
             uint64_t(e.ib_data_offset)+e.ib_bytes>render_ipc::kAssetDataBytes) continue;
         if (emitting && mesh.has_bounds && e.update_seq==mesh.update_seq && !(e.flags&7) &&
             (dc.start_index || dc.base_vertex || mesh.index_count!=dc.index_count) &&
             std::none_of(mesh.emitters.begin(),mesh.emitters.end(),[&](const auto& l){return l.matches(dc);})) {
             EmittingRange range;
-            if (range.measure(dc,a->data+e.vb_data_offset,e.vb_bytes,e.vb_stride,e.pos_offset,
+            if (range.measure(dc,vertex_source(e,a->data),e.vb_bytes,e.vb_stride,e.pos_offset,
                               a->data+e.ib_data_offset,e.ib_bytes,e.ib_is_32bit!=0))
                 mesh.emitters.push_back(range);
         }
@@ -1647,7 +1796,7 @@ UINT LiveRenderer::sync_arena(em2dx::render_ipc::AssetArenaHandle& arena, UINT m
             std::any_of(mesh.layers.begin(),mesh.layers.end(),[&](auto& l){return l.matches(dc);})) continue;
         if (e.vb_stride!=72 || e.vb_bytes!=UINT64(mesh.vertex_count)*e.vb_stride ||
             e.ib_bytes!=mesh.ibv.SizeInBytes) continue;
-        auto data=layer_frames(a->data+e.vb_data_offset,mesh.vertex_count,
+        auto data=layer_frames(vertex_source(e,a->data),mesh.vertex_count,
             a->data+e.ib_data_offset,mesh.index_count,mesh.index_format==DXGI_FORMAT_R32_UINT,
             dc.start_index,dc.index_count,dc.base_vertex);
         UploadedMesh::LayerStream l{dc.start_index,dc.index_count,dc.base_vertex};
@@ -1676,7 +1825,7 @@ UINT LiveRenderer::sync_arena(em2dx::render_ipc::AssetArenaHandle& arena, UINT m
             // Repeat only seam vertices and rebase the affected range.
             auto* dst=mapped+bytes;
             // Do not read back from write-combined upload pages.
-            const auto* src=a->data+e.vb_data_offset;
+            const auto* src=vertex_source(e,a->data);
             copy_static_stream(dst,src,e.vb_bytes,mesh.repairedNormals,data.duplicates);
             memcpy(dst+vbBytes,data.indices.data(),ibBytes);
             l.splitVertices={start+bytes,vbBytes,stride};
@@ -2034,7 +2183,7 @@ void LiveRenderer::poll_shm_frame(em2dx::render_ipc::ShmTransport& shm) {
         if (mesh_generation_!=hdr.mesh_generation) {
             staticCasters_.clear();
             for (auto& grid:rigidFields_) grid.casters.reset();
-            meshes_.clear();
+            meshes_.clear(); decoded_.reset();
             geometryPages_.clear();
             localGeometryBytes_=0;
             staticPages_.clear();
@@ -2169,7 +2318,7 @@ void LiveRenderer::compute_scene_bounds(XMFLOAT3& out_center, float& out_radius)
     out_radius = fmaxf(1.0f, 0.5f * sqrtf(dx * dx + dy * dy + dz * dz));
 }
 
-ID3D12PipelineState* LiveRenderer::pipeline_for(const render_ipc::SceneDrawCmd& dc,bool reflection,bool basis,bool layer,bool opaque,bool interior,bool threads,SceneryLights lighting,bool fullMaterial) {
+ID3D12PipelineState* LiveRenderer::pipeline_for(const render_ipc::SceneDrawCmd& dc,bool reflection,bool basis,bool layer,bool opaque,bool interior,bool threads,SceneryLights lighting,bool fullMaterial,bool hdr) {
     const bool billboard=(dc.surface.shader_flags&render_ipc::kHoseBillboard)!=0;
     // Key the actual pipeline. Retail prepass states can collapse onto
     // the same depth-write, LEQUAL and coverage state in our opaque pass.
@@ -2200,9 +2349,10 @@ ID3D12PipelineState* LiveRenderer::pipeline_for(const render_ipc::SceneDrawCmd& 
                                          (flags==0x11c && variant==11));
         }
     }
-    auto& result = states_[uint64_t(key)|(uint64_t(layered)<<43)|(uint64_t(lighting)<<39)|(uint64_t(threads)<<38)|(uint64_t(particle)<<37)|(uint64_t(plainStatic)<<36)|(uint64_t(actor)<<35)|(uint64_t(opaque)<<32)|(uint64_t(interior)<<33)|(uint64_t(scroll)<<34)];
+    auto& result = states_[uint64_t(key)|(uint64_t(hdr)<<44)|(uint64_t(layered)<<43)|(uint64_t(lighting)<<39)|(uint64_t(threads)<<38)|(uint64_t(particle)<<37)|(uint64_t(plainStatic)<<36)|(uint64_t(actor)<<35)|(uint64_t(opaque)<<32)|(uint64_t(interior)<<33)|(uint64_t(scroll)<<34)];
     if (result) return result.Get();
     auto d = retail_desc_;
+    if (hdr) d.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (particle) d.PS={particlePS_->GetBufferPointer(),particlePS_->GetBufferSize()};
     else if (scroll) d.PS={scrollPS_->GetBufferPointer(),scrollPS_->GetBufferSize()};
     else if (interior) d.PS={interiorPS_->GetBufferPointer(),interiorPS_->GetBufferSize()};
@@ -2287,7 +2437,7 @@ ID3D12PipelineState* LiveRenderer::pipeline_for(const render_ipc::SceneDrawCmd& 
     if (FAILED(hr) && (layered || plainStatic || lighting!=SceneryLights::General)) {
         // Cache the fallback too. A driver rejecting one specialization
         // must never cause missing geometry or repeated creation stalls.
-        auto* fallback=pipeline_for(dc,reflection,basis,layer,opaque,interior,threads,SceneryLights::General,true);
+        auto* fallback=pipeline_for(dc,reflection,basis,layer,opaque,interior,threads,SceneryLights::General,true,hdr);
         result=fallback;
     }
     return result.Get();
@@ -2337,6 +2487,73 @@ static float field_distance(const UploadedMesh& mesh,const render_ipc::SceneDraw
     if (extent) *extent=(std::max)({XMVectorGetX(radius),XMVectorGetY(radius),XMVectorGetZ(radius)});
     const auto gap=XMVectorAbs(delta)-radius;
     return (std::max)({XMVectorGetX(gap),XMVectorGetY(gap),XMVectorGetZ(gap)});
+}
+
+LiveRenderer::PreparedDraw LiveRenderer::prepare_draw(const render_ipc::SceneDrawCmd& dc,
+        UINT target,bool world,bool allowBasis) const {
+    if (!(dc.depth&1) || dc.target!=target || !dc.camera.flags) return {};
+    const bool actor=dc.material_kind==render_ipc::MaterialKind::ActorCaster;
+    // Missing assets leave the game's original draw visible. The fallback
+    // white texture is never a valid replacement for a missing albedo.
+    unsigned resident=0;
+    for (unsigned i=0;i<4;++i)
+        resident|=unsigned(uploaded_tex_.contains(UINT(dc.material_hash>>(16*i))&65535u))<<i;
+    auto loaded=[&](unsigned stage) { return (resident>>stage)&1u; };
+    const float extra=(dc.surface.shader_flags&4)?dc.surface.harmonics[7][2]:0;
+    if (((dc.surface.shader_flags&render_ipc::kEmission) || (extra>=1 && extra<=3) || (extra>=7 && extra<=9)) &&
+        (!loaded(1) || !loaded(2) || !uploaded_tex_.count(dc.surface.emission_texture))) return {};
+    if (extra==13 && (!loaded(0) || !loaded(1) || !loaded(2) || !loaded(3) ||
+        !uploaded_tex_.count(dc.surface.emission_texture))) return {};
+    if (extra==10 && !loaded(1)) return {};
+    if (extra==4 && (!loaded(1) || !loaded(2))) return {};
+    if ((extra==5 || extra==6) && (!loaded(0) || (extra==5 && !loaded(1)))) return {};
+    const auto program=dc.surface.shader_flags;
+    if (render_ipc::prop_surface(program) && ((!world && !(program&128)) || !loaded(1) ||
+        (dc.surface.vertex_mode>=2 && !loaded(2)) ||
+        (((dc.surface.vertex_mode>=5 && dc.surface.vertex_mode<=6) || dc.surface.vertex_mode==8 || dc.surface.vertex_mode==9) && !uploaded_tex_.count(dc.surface.emission_texture)))) return {};
+    if (program==render_ipc::kProjectorScreen &&
+        (!loaded(3) || !uploaded_tex_.count(dc.surface.emission_texture))) return {};
+    const unsigned slots=program==render_ipc::kProjectorScreen?4u:program==render_ipc::kVertexColor?0u:render_ipc::scroll_surface(program)?render_ipc::scroll_textures(program>>27):
+        program==render_ipc::kPaintScreen?2u:render_ipc::alpha_surface(program) && (program>>29)!=2 && (program>>29)!=5 ? 2u :
+        (program&render_ipc::kGlow)?render_ipc::glow_textures(program):render_ipc::particle_textures(program);
+    if ((slots>=2 && !loaded(1)) || (slots>=3 && !loaded(2))) return {};
+    if ((!actor && program!=render_ipc::kSketch && slots && !loaded(0)) || ((dc.surface.shader_flags&(8|8192|render_ipc::kHose)) && !loaded(1)) ||
+        ((dc.surface.shader_flags&16) && !loaded(2)) ||
+        ((dc.surface.shader_flags&4096) && !loaded(3))) return {};
+    auto it = meshes_.find(static_cast<UINT>(dc.mesh_hash));
+    if (it==meshes_.end()) return {};
+    auto& m = it->second;
+    if (dc.base_vertex && m.compact()) return {};
+    const UploadedMesh::LayerStream* layer=nullptr;
+    if (allowBasis && m.vbv.StrideInBytes==render_ipc::kStaticBasisStride && world && needs_secondary_frame(dc.surface))
+        for (const auto& l:m.layers) if (l.matches(dc)) { layer=&l; break; }
+    if (bool(dc.surface.shader_flags&render_ipc::kHoseBillboard)!=(m.vbv.StrideInBytes==render_ipc::kHoseStride)) return {};
+    if (!dc.index_count || dc.start_index>=m.index_count ||
+        dc.index_count>m.index_count-dc.start_index) return {};
+    const auto& port = dc.camera.viewport;
+    if (!(port[2]>0 && port[3]>0 && port[2]<=1.01f && port[3]<=1.01f)) return {};
+    return {&m,layer,resident};
+}
+
+void LiveRenderer::Preparation::run() {
+    for (size_t i=0;i<draws.size();++i)
+        renderer->prepared_[i]=renderer->prepare_draw(draws[i],target,world,basis);
+    complete=true;
+}
+
+void LiveRenderer::TexturePreparation::run() {
+    using Timer=std::chrono::steady_clock;
+    const auto start=Timer::now();
+    added=renderer->sync_tex_arena(*arena,0);
+    ms=std::chrono::duration<double,std::milli>(Timer::now()-start).count();
+    done=true;
+}
+void CALLBACK LiveRenderer::TexturePreparation::callback(PTP_CALLBACK_INSTANCE,void* ctx,PTP_WORK) {
+    static_cast<TexturePreparation*>(ctx)->run();
+}
+
+void CALLBACK LiveRenderer::Preparation::callback(PTP_CALLBACK_INSTANCE,void* ctx,PTP_WORK) {
+    static_cast<Preparation*>(ctx)->run();
 }
 
 void LiveRenderer::record_scene(ID3D12GraphicsCommandList* cmd,
@@ -2477,7 +2694,8 @@ void LiveRenderer::record_scene(ID3D12GraphicsCommandList* cmd,
     const auto gpu_base = cb_upload_->GetGPUVirtualAddress() + frame_base;
     auto cpu_base = cb_mapped_ + frame_base;
     frame_cb_idx_ = (frame_cb_idx_ + 1) % kMaxFrameBuffers;
-    const UINT64 lightOffset=cb_per_frame_bytes_-worldLightBytes;
+    const UINT64 depthOffset=cb_per_frame_bytes_-(depthSignature_?depthBytes:0);
+    const UINT64 lightOffset=depthOffset-worldLightBytes;
     XMVECTOR fieldEye=XMVectorZero();
     UINT dropCount=0;
     bool ribbons=false;
@@ -2494,12 +2712,15 @@ void LiveRenderer::record_scene(ID3D12GraphicsCommandList* cmd,
         if (viewLights.location!=locationId) {
             viewLights={};
             viewLights.location=locationId;
+            staticCasters_.clear();
         }
         auto& crystalHistory=viewLights.crystals;
+        std::vector<bindings::WorldCrystals::Gem> overflowLights;
+        auto location=art::location(latest_frame_.header.views[0].flags);
         auto lighting=gather_lights(draws,meshes_,uploaded_tex_,
             latest_frame_.header.game_hwnd?&viewLights.bounce:nullptr,lightSelection_,reverseLightOrder_,
             latest_frame_.header.game_hwnd && tuning::enabled(tuning::persistence) && fullScreen?&viewLights.room:nullptr,
-            lighting_ms(),fixtureProbe_==20);
+            lighting_ms(),fixtureProbe_==20,&overflowLights,location);
         if (latest_frame_.header.game_hwnd) stabilize_bounce(lighting,viewLights.bounce,lighting_ms());
         if (!fullScreen) lighting.eye.w=0;
         static unsigned sceneFrames=0;
@@ -2590,8 +2811,8 @@ void LiveRenderer::record_scene(ID3D12GraphicsCommandList* cmd,
                 float t=.5f+.5f*sinf(.47f*p.x+.29f*p.z+.13f*p.y);
                 t=t*t*(3-2*t);
                 XMFLOAT4 energy=tex->second.finish==UploadedTex::Citrine ?
-                    XMFLOAT4{1.f,.36f,.026f,core} :
-                    XMFLOAT4{.055f+.945f*t,.48f-.445f*t,1.f-.48f*t,core};
+                    XMFLOAT4{2.8f,1.02f,.075f,core} :
+                    XMFLOAT4{(.055f+.945f*t)*2.8f,(.48f-.445f*t)*2.8f,(1.f-.48f*t)*2.8f,core};
                 crystalHistory.add(p,energy);
                 // MaterialLight also recognizes the standalone glow variant.
                 // Only suppress it if this draw supplied a mineral light.
@@ -2608,6 +2829,82 @@ void LiveRenderer::record_scene(ID3D12GraphicsCommandList* cmd,
                     .5f*(std::max)({extent.x,extent.y,extent.z}));
             }
         }
+        // Persist stationary room lights across camera turns so nothing pops or fades.
+        if (coherent && lighting.eye.w) {
+            if (viewLights.roomEyeValid) {
+                const float dx=lighting.eye.x-viewLights.roomEye.x,
+                            dy=lighting.eye.y-viewLights.roomEye.y,
+                            dz=lighting.eye.z-viewLights.roomEye.z;
+                if (dx*dx+dy*dy+dz*dz>400.f) viewLights.roomEmitters.clear();
+            }
+            viewLights.roomEye={lighting.eye.x,lighting.eye.y,lighting.eye.z};
+            viewLights.roomEyeValid=true;
+        }
+        auto persistRoom=[&](XMFLOAT4 center,XMFLOAT4 energy,uint32_t obj,uint32_t first) {
+            if (!std::isfinite(center.x+center.y+center.z+center.w+energy.x+energy.y+energy.z+energy.w) ||
+                !(center.w>0) || !(energy.x+energy.y+energy.z>0.02f)) return;
+            for (auto& existing:viewLights.roomEmitters) {
+                if ((obj && existing.object==obj && existing.first==first) ||
+                    ((existing.center.x-center.x)*(existing.center.x-center.x)+
+                     (existing.center.y-center.y)*(existing.center.y-center.y)+
+                     (existing.center.z-center.z)*(existing.center.z-center.z)<.56f)) {
+                    existing.center=center;
+                    existing.energy=energy;
+                    return;
+                }
+            }
+            if (viewLights.roomEmitters.size()<256)
+                viewLights.roomEmitters.push_back({center,energy,obj,first});
+        };
+        // 1) All overflow NiPointLight/NiSpotLight sources beyond the top 7.
+        for (const auto& g:overflowLights) {
+            crystalHistory.add(g.center,g.energy);
+            persistRoom(g.center,g.energy,0,0);
+        }
+        // 2) Verified luminous fixtures only (MaterialLight, Lamp, Carving).
+        // Blindly scraping arbitrary kGlow/emissive meshes creates uncalibrated blobs;
+        // those surfaces already self-glow cleanly in linear HDR + HDR bloom.
+        for (size_t idx=0;idx<draws.size();++idx) {
+            if (idx<mineralDraws.size() && mineralDraws.test(idx)) continue;
+            const auto& dc=draws[idx];
+            const auto& s=dc.surface;
+            const auto matLight=MaterialLight::read(dc);
+            auto tex=uploaded_tex_.find(UINT(dc.material_hash&65535));
+            const bool hasLuminousTex=tex!=uploaded_tex_.end() &&
+                (tex->second.finish==UploadedTex::Lamp || tex->second.finish==UploadedTex::Carving);
+            if (!(matLight.gain>0 || hasLuminousTex)) continue;
+            auto it=meshes_.find(UINT(dc.mesh_hash));
+            if (it==meshes_.end() || !it->second.has_bounds) continue;
+            const auto& m=it->second;
+            XMFLOAT4X4 mat; memcpy(&mat,dc.world,sizeof(mat));
+            const auto model=XMLoadFloat4x4(&mat);
+            const float scale=XMVectorGetX(XMVector3Length(model.r[0]));
+            if (!(scale>0.01f && scale<50.f)) continue;
+            auto lo=XMLoadFloat3(&m.bounds_min), hi=XMLoadFloat3(&m.bounds_max);
+            XMFLOAT3 ext; XMStoreFloat3(&ext,hi-lo);
+            const float radius=.5f*scale*(std::max)({ext.x,ext.y,ext.z});
+            if (!(radius>.08f && radius<3.8f)) continue;
+            XMFLOAT4 p{};
+            XMStoreFloat4(&p,XMVector3TransformCoord((lo+hi)*.5f,model));
+            const float core=std::clamp(radius*.55f,.30f,1.15f);
+            p.w=std::clamp(6.0f+2.4f*core,6.0f,13.5f);
+            float r=0,g=0,b=0;
+            if (matLight.gain>0) {
+                r=matLight.rgb[0]*matLight.gain; g=matLight.rgb[1]*matLight.gain; b=matLight.rgb[2]*matLight.gain;
+            } else if (tex->second.finish==UploadedTex::Lamp) {
+                r=1.10f; g=.58f; b=.16f;
+            } else {
+                r=1.05f; g=.44f; b=.08f;
+            }
+            const float peak=(std::max)({r,g,b,0.001f});
+            const float norm=peak>1.15f?(1.15f/peak):(peak<.35f?(.50f/peak):1.f);
+            const XMFLOAT4 energy{r*norm,g*norm,b*norm,core};
+            crystalHistory.add(p,energy);
+            if (!dc.blend && dc.material_kind==render_ipc::MaterialKind::Opaque)
+                persistRoom(p,energy,dc.object_id,dc.start_index);
+        }
+        // 3) Re-inject all persistent stationary room emitters so behind-camera lights never fade.
+        for (const auto& re:viewLights.roomEmitters) crystalHistory.add(re.center,re.energy);
         const unsigned filteredGems=crystalHistory.finish(gems);
         const unsigned activeGems=tuning::enabled(tuning::crystals)?filteredGems:0;
         if (activeGems && !latest_frame_.header.game_hwnd && sceneFrames==1)
@@ -2638,7 +2935,6 @@ void LiveRenderer::record_scene(ID3D12GraphicsCommandList* cmd,
         traceField=lighting.eye.w!=0 && !omitField_ && !tiles && !rgbaReadback;
         // The selection score in ambient.w is CPU-only after stabilization.
         lighting.ambient.w=traceField?1.f+.38f*strengths_[1]:-1.f;
-        auto location=art::location(latest_frame_.header.views[0].flags);
         if (location && location->name=="ftl_blotworxdragon" && !tiles && !rgbaReadback && tuning::enabled(tuning::props)) {
             // Inner rim, liquid height, outer bank and unwrapped pulse phase.
             const double clock=latest_frame_.header.game_hwnd?lighting_ms():0.;
@@ -2838,6 +3134,32 @@ void LiveRenderer::record_scene(ID3D12GraphicsCommandList* cmd,
     }
     SketchPage pages[4]{};
     const bool world=(features&kWorldLighting) && !tiles && !rgbaReadback;
+    // Resolve draw dependencies once. The render thread may build derived
+    // texture views below, but arena membership and geometry stay fixed.
+    const auto liveCount=std::min<size_t>(draws.size(),kMaxLiveDraws);
+    prepared_.resize(liveCount);
+    auto& job=preparation_;
+    job.renderer=this;
+    job.draws=draws.first(liveCount);
+    job.target=target;
+    job.world=world;
+    job.basis=!wireframe && !tiles;
+    job.complete=false;
+    const bool parallel=world && liveCount>=128;
+    if (parallel && !job.work)
+        job.work=CreateThreadpoolWork(Preparation::callback,&job,nullptr);
+    if (parallel && job.work) SubmitThreadpoolWork(job.work);
+    else job.run();
+    // On exceptions, drain the worker before the scene can be replaced.
+    struct Join {
+        Preparation& job;
+        bool pending;
+        void drain() {
+            if (pending) WaitForThreadpoolWorkCallbacks(job.work,TRUE);
+            pending=false;
+        }
+        ~Join() { drain(); }
+    } preparation{job,parallel && job.work};
     // The third descriptor of each resident triple is reserved for a
     // reconstructed albedo. Other roles of the very same ID keep the
     // original SRV, including cutout masks, normal maps and shadow draws.
@@ -3010,13 +3332,8 @@ void LiveRenderer::record_scene(ID3D12GraphicsCommandList* cmd,
     shadowDraws_.clear();
     if (world && !draws.empty() && latest_frame_.header.game_hwnd) {
         auto& cache=staticCasters_;
-        if (!cache.empty()) {
-            auto a=XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(cache.front().draw.camera.camera_pos));
-            auto b=XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(draws.front().camera.camera_pos));
-            if (XMVectorGetX(XMVector3LengthSq(a-b))>400) cache.clear();
-        }
         const auto frame=latest_frame_.header.frame_index;
-        CasterIndex<512,true> index;
+        CasterIndex<2048,true> index;
         auto rebuild=[&](){
             index.head.fill(0);
             for (unsigned i=0;i<cache.size();++i) index.add(cache[i].draw,i);
@@ -3034,19 +3351,34 @@ void LiveRenderer::record_scene(ID3D12GraphicsCommandList* cmd,
                 continue;
             }
             if (slot<cache.size()) cache[slot]={dc,frame};
-            else if (cache.size()<512) {
+            else if (cache.size()<2048) {
                 index.add(dc,unsigned(cache.size()));
                 cache.push_back({dc,frame});
             }
         }
-        std::erase_if(cache,[&](const StaticCaster& c){return frame-c.seen>96;});
+        // Keep static shadow casters resident for the entire level (never pop out
+        // when the camera turns away). Distance-cull off-screen casters beyond the
+        // shadow box so low-end GPUs never rasterize distant invisible geometry.
+        std::erase_if(cache,[&](const StaticCaster& c){return meshes_.find(UINT(c.draw.mesh_hash))==meshes_.end();});
+        const float cx=draws.front().camera.camera_pos[0],
+                    cy=draws.front().camera.camera_pos[1],
+                    cz=draws.front().camera.camera_pos[2];
         for (auto& old:cache) if (old.seen!=frame) {
             if (draws.size()+shadowDraws_.size()>=kMaxLiveDraws) break;
+            const float dx=old.draw.world[12]-cx, dy=old.draw.world[13]-cy, dz=old.draw.world[14]-cz;
+            if (dx*dx+dy*dy+dz*dz>58.f*58.f) continue;
             auto& caster=shadowDraws_.emplace_back(old.draw);
             caster.target=target;
             caster.camera=draws.front().camera;
         }
     }
+    // If the pool was saturated, cancel the queued callback and finish
+    // the work here instead of waiting for an unrelated system task.
+    preparation.drain();
+    if (!job.complete) job.run();
+    job.draws={};
+    for (const auto& caster:shadowDraws_)
+        prepared_.push_back(prepare_draw(caster,target,world,false));
     profile.split(2);
     timestamp(cmd,1);
     D3D12_RESOURCE_BARRIER orderBits{};
@@ -3091,13 +3423,15 @@ void LiveRenderer::record_scene(ID3D12GraphicsCommandList* cmd,
     if (pass==1) { profile.split(3); timestamp(cmd,2); }
     const bool voxelizing=pass<0, casting=pass<=0, priming=pass==1;
     if (priming && !prime) continue;
+    const bool indirect=priming && depthSignature_ && draws.size()>=64;
+    if (indirect) for (auto& batch:depthBatches_) batch.clear();
     if (pass!=3) draw_slot=0;
     if (pass==3) {
         cmd->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
         barrier(scene_rt_.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE);
-        barrier(composite_rt_.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_DEST);
-        cmd->CopyResource(composite_rt_.Get(),scene_rt_.Get());
-        barrier(composite_rt_.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        barrier(refract_rt_.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_DEST);
+        cmd->CopyResource(refract_rt_.Get(),scene_rt_.Get());
+        barrier(refract_rt_.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         barrier(scene_rt_.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
         cmd->OMSetRenderTargets(reflection?2:1,targets,FALSE,&dsv);
     } else if (voxelizing) {
@@ -3128,47 +3462,31 @@ void LiveRenderer::record_scene(ID3D12GraphicsCommandList* cmd,
     // Preserve Gamebryo submission order, including transparent passes.
     const size_t total=draws.size()+(casting?shadowDraws_.size():0);
     ID3D12PipelineState* bound=nullptr;
+    UINT64 boundTable[24]{};
+    auto bindTable=[&](UINT slot,D3D12_GPU_DESCRIPTOR_HANDLE h) {
+        if (boundTable[slot]!=h.ptr) {
+            boundTable[slot]=h.ptr;
+            cmd->SetGraphicsRootDescriptorTable(slot,h);
+        }
+    };
+    D3D12_VIEWPORT boundVp{};
+    bool haveVp=false;
     for (size_t source=0;source<total && source<kMaxLiveDraws;++source) {
         const bool historical=source>=draws.size();
         const auto& dc=historical?shadowDraws_[source-draws.size()]:draws[source];
         if (!(dc.depth&1)) continue;
         const bool actor=dc.material_kind==render_ipc::MaterialKind::ActorCaster;
         if (inkPass && !casting && refracting(dc)!=(pass==3)) continue;
-        // Missing assets leave the game's original draw visible. The fallback
-        // white texture is never a valid replacement for a missing albedo.
-        auto loaded=[&](unsigned stage) {
-            return uploaded_tex_.count((dc.material_hash>>(stage*16))&65535u)!=0;
-        };
-        const float extra=(dc.surface.shader_flags&4)?dc.surface.harmonics[7][2]:0;
-        if (((dc.surface.shader_flags&render_ipc::kEmission) || (extra>=1 && extra<=3) || (extra>=7 && extra<=9)) &&
-            (!loaded(1) || !loaded(2) || !uploaded_tex_.count(dc.surface.emission_texture))) continue;
-        if (extra==13 && (!loaded(0) || !loaded(1) || !loaded(2) || !loaded(3) ||
-            !uploaded_tex_.count(dc.surface.emission_texture))) continue;
-        if (extra==10 && !loaded(1)) continue;
-        if (extra==4 && (!loaded(1) || !loaded(2))) continue;
-        if ((extra==5 || extra==6) && (!loaded(0) || (extra==5 && !loaded(1)))) continue;
-        const auto program=dc.surface.shader_flags;
-        if (render_ipc::prop_surface(program) && ((!world && !(program&128)) || !loaded(1) ||
-            (dc.surface.vertex_mode>=2 && !loaded(2)) ||
-            (((dc.surface.vertex_mode>=5 && dc.surface.vertex_mode<=6) || dc.surface.vertex_mode==8 || dc.surface.vertex_mode==9) && !uploaded_tex_.count(dc.surface.emission_texture)))) continue;
-        if (program==render_ipc::kProjectorScreen &&
-            (!loaded(3) || !uploaded_tex_.count(dc.surface.emission_texture))) continue;
-        const unsigned slots=program==render_ipc::kProjectorScreen?4u:program==render_ipc::kVertexColor?0u:render_ipc::scroll_surface(program)?render_ipc::scroll_textures(program>>27):
-            program==render_ipc::kPaintScreen?2u:render_ipc::alpha_surface(program) && (program>>29)!=2 && (program>>29)!=5 ? 2u :
-            (program&render_ipc::kGlow)?render_ipc::glow_textures(program):render_ipc::particle_textures(program);
-        if ((slots>=2 && !loaded(1)) || (slots>=3 && !loaded(2))) continue;
-        if ((!actor && program!=render_ipc::kSketch && slots && !loaded(0)) || ((dc.surface.shader_flags&(8|8192|render_ipc::kHose)) && !loaded(1)) ||
-            ((dc.surface.shader_flags&16) && !loaded(2)) ||
-            ((dc.surface.shader_flags&4096) && !loaded(3))) continue;
-        if (dc.target!=target) continue;
         if (draw_slot>=kMaxLiveDraws) break;
-        auto it = meshes_.find(static_cast<UINT>(dc.mesh_hash));
-        if (it==meshes_.end() || !dc.camera.flags) continue;
-        auto& m = it->second;
+        const auto& item=prepared_[source];
+        if (!item.mesh) continue;
+        const auto& m=*item.mesh;
+        auto loaded=[&](unsigned stage) { return (item.resident>>stage)&1u; };
+        const auto program=dc.surface.shader_flags;
+        const float extra=(program&4)?dc.surface.harmonics[7][2]:0;
         float extent=0;
         const float fieldGap=voxelizing || (priming && traceField)?field_distance(m,dc,fieldEye,priming?&extent:nullptr):0;
         if (voxelizing && (dc.blend || fieldGap>24.76f)) continue;
-        if (dc.base_vertex && m.compact()) continue; // failed promotion
         const bool basis=m.vbv.StrideInBytes==render_ipc::kStaticBasisStride && !wireframe && !tiles;
         // Only known unmasked programs may bypass projectedCutout and testOpacity.
         const bool solid=world && !dc.blend && (dc.depth&1) && !(dc.surface.alpha_flags&512);
@@ -3185,14 +3503,8 @@ void LiveRenderer::record_scene(ID3D12GraphicsCommandList* cmd,
         const bool solidProp=solidStatic && render_ipc::prop_surface(program) && !(program&4096);
         if (priming && (!(solidWorld || interior || solidProp) ||
             (fieldGap>12.38f && extent<.25f*fieldGap))) continue;
-        const UploadedMesh::LayerStream* layer=nullptr;
-        if (basis && world && !casting && needs_secondary_frame(dc.surface))
-            for (const auto& l:m.layers) if (l.matches(dc)) { layer=&l; break; }
-        if (bool(dc.surface.shader_flags&render_ipc::kHoseBillboard)!=(m.vbv.StrideInBytes==render_ipc::kHoseStride)) continue;
-        if (!dc.index_count || dc.start_index>=m.index_count ||
-            dc.index_count>m.index_count-dc.start_index) continue;
-        const auto& port = dc.camera.viewport;
-        if (!(port[2]>0 && port[3]>0 && port[2]<=1.01f && port[3]<=1.01f)) continue;
+        const auto* layer=casting?nullptr:item.layer;
+        const auto& port=dc.camera.viewport;
         const bool combined=!tiles && !rgbaReadback && !dc.blend &&
             (dc.object_clip[3] || dc.object_clip[7] || dc.object_clip[11] || dc.object_clip[15]) &&
             (actor || (program&4) || program==render_ipc::kVertexColor || program==render_ipc::kProjectorScreen || render_ipc::prop_surface(program));
@@ -3249,7 +3561,7 @@ void LiveRenderer::record_scene(ID3D12GraphicsCommandList* cmd,
         } else if (casting) {
             if (extra==5 || extra==6 || program==render_ipc::kVertexColor || program==render_ipc::kProjectorScreen ||
                 (actor && omitActorShadow_)) continue;
-            if (!historical && !wireframe && !pipeline_for(dc,reflection,basis,false,solidWorld,false,false,sceneryLights)) continue;
+            if (!historical && !wireframe && !pipeline_for(dc,reflection,basis,false,solidWorld,false,false,sceneryLights,false,postprocess)) continue;
             viewport=actor?D3D12_VIEWPORT{sunSize,0,768,768,0,1}:D3D12_VIEWPORT{0,0,sunSize,sunSize,0,1};
             pso=((program&4096) || (dc.surface.alpha_flags&512))?sunPipeline_.Get():solidShadow_.Get();
             if (voxelizing) {
@@ -3265,7 +3577,7 @@ void LiveRenderer::record_scene(ID3D12GraphicsCommandList* cmd,
                 if (pso==solidShadow_.Get()) ++profile.active->solid;
                 else ++profile.active->clipped;
             }
-        } else pso=wireframe ? pso_wire_.Get() : pipeline_for(dc,reflection,basis,layer!=nullptr,solidWorld,interior,false,sceneryLights);
+        } else pso=wireframe ? pso_wire_.Get() : pipeline_for(dc,reflection,basis,layer!=nullptr,solidWorld,interior,false,sceneryLights,false,postprocess);
         if (!pso) continue;
         const bool shadowOnly=historical || (actor && (!world || !loaded(0)));
         if (!casting && shadowOnly) { if (world) ++draw_slot; continue; }
@@ -3273,8 +3585,25 @@ void LiveRenderer::record_scene(ID3D12GraphicsCommandList* cmd,
             pso=cameraDepth_[dc.cull==3?2:dc.cull==2?1:0].Get();
             if (profile.active) ++profile.active->depthDraws;
         }
+        if (indirect) {
+            // The depth VS consumes only stream zero. The two pixel origins
+            // and three cull modes give at most six ExecuteIndirect calls.
+            const UINT group=(clipOffset?0:3)+(dc.cull==3?2:dc.cull==2?1:0);
+            const bool split=layer && layer->splitIndices.SizeInBytes;
+            const auto object=gpu_base+(1+source)*cb_slot_stride_;
+            depthBatches_[group].push_back({
+                object+kMaxLiveDraws*cb_slot_stride_,object,
+                split?layer->splitVertices:m.vbv,split?layer->splitIndices:m.ibv,
+                {dc.index_count,1,split?0u:dc.start_index,split?0:dc.base_vertex-INT(m.first_vertex),0}});
+            ++draw_slot;
+            continue;
+        }
         if (bound!=pso) { cmd->SetPipelineState(pso); bound=pso; }
-        cmd->RSSetViewports(1,&viewport);
+        if (!haveVp || memcmp(&boundVp,&viewport,sizeof(viewport))!=0) {
+            cmd->RSSetViewports(1,&viewport);
+            boundVp=viewport;
+            haveVp=true;
+        }
         // Both passes are recorded into one list and submitted together.
         // Address by source index so a skipped draw cannot shift later slots.
         // Color fills shared constants before submission. Casters without a
@@ -3350,19 +3679,19 @@ void LiveRenderer::record_scene(ID3D12GraphicsCommandList* cmd,
         cmd->SetGraphicsRootConstantBufferView(0,gpu_base+frame);
         cmd->SetGraphicsRootConstantBufferView(1,gpu_base+offset);
         if (voxelizing && depthOnly)
-            cmd->SetGraphicsRootDescriptorTable(2,srv_table_for_tex(UINT(dc.material_hash&65535)));
+            bindTable(2,srv_table_for_tex(UINT(dc.material_hash&65535)));
         if (!depthOnly) {
             for (UINT i=0;i<3;++i) {
                 UINT id = (dc.material_hash>>(16*i))&65535;
                 auto handle = srv_table_for_tex(id);
-                if (!i) cmd->SetGraphicsRootDescriptorTable(19,handle);
-                auto map=uploaded_tex_.find(id);
+                if (!i) bindTable(19,handle);
+                auto map=id?uploaded_tex_.find(id):uploaded_tex_.end();
                 if (map==uploaded_tex_.end()) handle.ptr += i*srv_inc_;
                 else if (i==0 && cacheColors && !casting && map->second.filteredMipReady && pigmentDraw(dc)) {
                     map->second.filteredMipUse=filteredMipView_;
                     handle.ptr+=2*srv_inc_;
                 }
-                cmd->SetGraphicsRootDescriptorTable(2+i,handle);
+                bindTable(2+i,handle);
             }
             if ((program&4) && extra==4) {
                 // Immutable descriptors survive in-flight command lists and
@@ -3376,11 +3705,11 @@ void LiveRenderer::record_scene(ID3D12GraphicsCommandList* cmd,
                     bindSampler(12,projection_sampler(dc.surface.depth_source,1,render_ipc::MaskSampling::read(dc,1)));
             }
             // t3 is the frame shadow map. t4 varies per paintable object.
-            cmd->SetGraphicsRootDescriptorTable(6,pass==3?inkSrv:srv_table_for_tex(UINT(dc.material_hash>>48)));
+            bindTable(6,pass==3?inkSrv:srv_table_for_tex(UINT(dc.material_hash>>48)));
             if (vein) for (unsigned i=0;i<3;++i)
-                cmd->SetGraphicsRootDescriptorTable(16+i,srv_table_for_tex(UINT(dc.surface.harmonics[4][i])));
-            cmd->SetGraphicsRootDescriptorTable(9,materialSrv);
-            cmd->SetGraphicsRootDescriptorTable(7,srv_table_for_tex(dc.surface.emission_texture));
+                bindTable(16+i,srv_table_for_tex(UINT(dc.surface.harmonics[4][i])));
+            bindTable(9,materialSrv);
+            bindTable(7,srv_table_for_tex(dc.surface.emission_texture));
         }
         const bool split=layer && layer->splitIndices.SizeInBytes;
         if (layer) {
@@ -3424,7 +3753,7 @@ void LiveRenderer::record_scene(ID3D12GraphicsCommandList* cmd,
                 }
                 strip.point[0][2].w=inkClock;
                 memcpy(cpu_base+tail,&strip,sizeof(strip));
-                if (auto inkState=pipeline_for(dc,reflection,false,false,true,false,true)) {
+                if (auto inkState=pipeline_for(dc,reflection,false,false,true,false,true,SceneryLights::General,false,postprocess)) {
                     cmd->SetPipelineState(inkState);
                     cmd->DrawInstanced(6*12*ink::steps,ink::strands+(tuning::enabled(tuning::jumpInk)?history.dropCount:0),0,0);
                     drewInk_=true;
@@ -3451,6 +3780,28 @@ void LiveRenderer::record_scene(ID3D12GraphicsCommandList* cmd,
             barrier(output_.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
         }
         ++draw_slot;
+    }
+    if (indirect) {
+        UINT64 cursor=depthOffset;
+        UINT batches=0;
+        for (UINT group=0;group<depthBatches_.size();++group) {
+            const auto& batch=depthBatches_[group];
+            if (batch.empty()) continue;
+            const auto bytes=batch.size()*sizeof(DepthCommand);
+            memcpy(cpu_base+cursor,batch.data(),bytes);
+            const float origin=group<3?0.f:.5f;
+            const D3D12_VIEWPORT viewport{origin,origin,float(width),float(height),0,1};
+            cmd->RSSetViewports(1,&viewport);
+            cmd->SetPipelineState(cameraDepth_[group%3].Get());
+            cmd->ExecuteIndirect(depthSignature_.Get(),UINT(batch.size()),cb_upload_.Get(),
+                                 frame_base+cursor,nullptr,0);
+            cursor+=bytes;
+            ++batches;
+        }
+        if (batches && !reportedDepthBatch_) {
+            diagnostic("NI_DEPTH: indirect=%u draws=%u\n",batches,UINT((cursor-depthOffset)/sizeof(DepthCommand)));
+            reportedDepthBatch_=true;
+        }
     }
     if (voxelizing) {
         if (timeParts_) timestamp(cmd,7);
@@ -3568,8 +3919,8 @@ void LiveRenderer::record_scene(ID3D12GraphicsCommandList* cmd,
     }
     profile.split(4);
     if (postprocess) {
-        const UINT bw = (width / 2 > 0) ? (width / 2) : 1;
-        const UINT bh = (height / 2 > 0) ? (height / 2) : 1;
+        const UINT bw = (width / 4 > 0) ? (width / 4) : 1;
+        const UINT bh = (height / 4 > 0) ? (height / 4) : 1;
         D3D12_CPU_DESCRIPTOR_HANDLE rtv_a = pp_rtv_heap_->GetCPUDescriptorHandleForHeapStart();
         rtv_a.ptr += rtv_inc_;
         D3D12_CPU_DESCRIPTOR_HANDLE rtv_b = rtv_a;
@@ -4013,29 +4364,13 @@ bool LiveRenderer::capture_bmp(em2dx::render_ipc::ShmTransport& shm,
         sample->assets=(HelperWindow::qpc()-profile.wake)*scale;
         for (double& v:sample->gpu) v=-1;
     }
-    // Only overlap substantial loads. Sample both caches before launching
-    // work, so ordinary animation updates stay on the render thread.
-    bool overlap=false;
-    if (draws.size()>=48 && arena.is_open() && tex_arena.is_open()) {
-        unsigned coldMeshes=0,coldTextures=0;
-        // Small groups of new assets often arrive together between
-        // two old parts of a scene. Count actual misses across the view.
-        UINT priorMesh=0, priorTex=0;
-        for (const auto& d:draws) {
-            const auto texture=UINT(d.material_hash&65535);
-            if (coldMeshes<6 && d.mesh_hash && d.mesh_hash!=priorMesh &&
-                d.mesh_hash<=render_ipc::kMaxMeshAssets && !meshes_.count(UINT(d.mesh_hash))) {
-                ++coldMeshes;
-                priorMesh=UINT(d.mesh_hash);
-            }
-            if (coldTextures<3 && texture && texture!=priorTex &&
-                texture<=render_ipc::kMaxTexAssets && !uploaded_tex_.count(texture)) {
-                ++coldTextures;
-                priorTex=texture;
-            }
-            if (coldMeshes>=6 && coldTextures>=3) {overlap=true;break;}
-        }
-    }
+    // Avoid scanning both caches just to decide whether to scan them again.
+    static const bool multicore=GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)>=4;
+    auto& job=textureJob_;
+    bool overlap=multicore && draws.size()>=128 && arena.is_open() && tex_arena.is_open();
+    if (overlap && !job.work)
+        job.work=CreateThreadpoolWork(TexturePreparation::callback,&job,nullptr);
+    overlap=overlap && job.work;
     // The snapshot is read-only. The texture job owns texture pages and
     // descriptors, while this thread owns geometry pages and layer streams.
     // Join before command recording or another snapshot can replace draws.
@@ -4043,21 +4378,18 @@ bool LiveRenderer::capture_bmp(em2dx::render_ipc::ShmTransport& shm,
     const auto oldGeometryPages=geometryPages_.size()+staticPages_.size();
     const auto oldTexturePages=texturePages_.size();
     double texMs=0;
-    auto prepareTextures=[&] {
-        const auto start=Clock::now();
-        const UINT added=sync_tex_arena(tex_arena,0);
-        texMs=Ms(Clock::now()-start).count();
-        return added;
-    };
-    std::future<UINT> pending;
-    if (overlap) {
-        try { pending=std::async(std::launch::async,prepareTextures); }
-        catch (const std::system_error&) { overlap=false; }
-    }
+    job.renderer=this;
+    job.arena=&tex_arena;
+    job.done=false;
+    if (overlap) SubmitThreadpoolWork(job.work);
     const auto meshStart=Clock::now();
     const UINT addedMeshes=sync_arena(arena, 0);
     const auto meshEnd=Clock::now();
-    const UINT addedTextures=overlap?pending.get():prepareTextures();
+    if (overlap) WaitForThreadpoolWorkCallbacks(job.work,TRUE);
+    if (!job.done) { overlap=false; job.run(); }
+    const UINT addedTextures=job.added;
+    texMs=job.ms;
+    job.arena=nullptr;
     // Apply before preparing the depth and color passes so they agree.
     // Keep explicit CW/CCW values and mirrored costume transforms.
     if (visuals_&kWorldLighting) for (auto& dc:latest_frame_.draws) {
@@ -4088,6 +4420,11 @@ bool LiveRenderer::capture_bmp(em2dx::render_ipc::ShmTransport& shm,
             Ms(t1-t0).count(),unsigned(overlap));
     }
 
+    if ((depth_target_ && (depth_w_!=width || depth_h_!=height)) ||
+        (output_ && (width!=output_width_ || height!=output_height_))) {
+        if (!wait_idle()) return false;
+        memset(frame_fence_values_,0,sizeof(frame_fence_values_));
+    }
     if (!create_depth_target(width, height)) return false;
 
     D3D12_HEAP_PROPERTIES def_hp{D3D12_HEAP_TYPE_DEFAULT};
@@ -4108,7 +4445,7 @@ bool LiveRenderer::capture_bmp(em2dx::render_ipc::ShmTransport& shm,
     auto& rt=output_;
     auto& rtv_heap=output_rtv_;
     auto& readback=readback_;
-    const bool resize=!rt || !rtv_heap || !readback || width!=output_width_ || height!=output_height_;
+    const bool resize=!rt || !rtv_heap || width!=output_width_ || height!=output_height_;
     if (resize) {
         rt.Reset(); rtv_heap.Reset(); readback.Reset();
         if (FAILED(device_->CreateCommittedResource(&def_hp, D3D12_HEAP_FLAG_NONE, &rt_desc,
@@ -4145,12 +4482,6 @@ bool LiveRenderer::capture_bmp(em2dx::render_ipc::ShmTransport& shm,
     rbd.MipLevels = 1;
     rbd.SampleDesc.Count = 1;
     rbd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    if (resize && FAILED(device_->CreateCommittedResource(&rb_hp, D3D12_HEAP_FLAG_NONE, &rbd,
-                                                D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                IID_PPV_ARGS(&readback)))) {
-        return false;
-    }
-
     const bool packRGBA=rgbaAtlas && draws.size()>1;
     const bool atlas=sketches || packRGBA;
     const bool layer=paired || (!out_bmp && draws.size()==1 &&
@@ -4160,6 +4491,10 @@ bool LiveRenderer::capture_bmp(em2dx::render_ipc::ShmTransport& shm,
     const UINT serial=need_depth && header.game_hwnd?UINT(shm.channel()->gpu_serial):0;
     auto& exchange=exchanges_[(serial>>1)&1u];
     if (serial && (exchange.pid!=header.game_pid || exchange.serial!=serial)) {
+        if (exchange.buffer || exchange.ready) {
+            if (!wait_idle()) return false;
+            memset(frame_fence_values_,0,sizeof(frame_fence_values_));
+        }
         exchange=Exchange{};
         exchange.pid=header.game_pid;
         exchange.serial=serial;
@@ -4191,11 +4526,31 @@ bool LiveRenderer::capture_bmp(em2dx::render_ipc::ShmTransport& shm,
                  DeleteFileW(L"em2dx_coverage.flag");
     }
     const bool resident=!coverage && serial && exchange.ready && exchange.buffer && exchange.buffer->GetDesc().Width>=rbd.Width;
+    // A shared frame never maps its color/depth on the CPU. Allocate the
+    // fallback only when a capture, layer or unshared frame needs it.
+    if (!resident && !readback && FAILED(device_->CreateCommittedResource(&rb_hp,
+            D3D12_HEAP_FLAG_NONE,&rbd,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,
+            IID_PPV_ARGS(&readback)))) return false;
     D3D12_TEXTURE_COPY_LOCATION rc_dst{resident?exchange.buffer.Get():readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
     rc_dst.PlacedFootprint = rfp;
     D3D12_TEXTURE_COPY_LOCATION rc_src{rt.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
-    cmd_allocs_[0]->Reset();
-    cmd_list_->Reset(cmd_allocs_[0].Get(), wireframe ? pso_wire_.Get() : pso_solid_.Get());
+    const UINT slot=frame_cb_idx_;
+    if (frame_fence_values_[slot] && fence_) {
+        const UINT64 target=frame_fence_values_[slot];
+        auto check=[&]{ return render_ipc::fence_state(fence_->GetCompletedValue(),target); };
+        auto state=check();
+        if (state==render_ipc::Completion::Pending && fence_event_ &&
+            SUCCEEDED(fence_->SetEventOnCompletion(target,fence_event_))) {
+            state=render_ipc::wait_completion(fence_event_,500,check);
+            if (state!=render_ipc::Completion::Ready) state=check();
+        }
+        if (state==render_ipc::Completion::Pending) {
+            do { Sleep(1); state=check(); } while (state==render_ipc::Completion::Pending);
+        }
+        if (state!=render_ipc::Completion::Ready) { queue_failed_=true; return false; }
+    }
+    cmd_allocs_[slot]->Reset();
+    cmd_list_->Reset(cmd_allocs_[slot].Get(), wireframe ? pso_wire_.Get() : pso_solid_.Get());
     timingActive_=false;
     timingMask_=0;
     timeParts_=replay || sample;
@@ -4215,7 +4570,7 @@ bool LiveRenderer::capture_bmp(em2dx::render_ipc::ShmTransport& shm,
                 nullptr,IID_PPV_ARGS(surfaceReadback_.ReleaseAndGetAddressOf())))) return false;
     }
     constexpr UINT numTimestamps=11;
-    if (replay || (need_depth && header.game_hwnd)) {
+    if (replay || sample || (need_depth && header.game_hwnd && (header.frame_index%60==0))) {
         if (!timingHeap_ && SUCCEEDED(queue_->GetTimestampFrequency(&ticksPerSecond_)) && ticksPerSecond_) {
             D3D12_QUERY_HEAP_DESC q{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,numTimestamps,0};
             if (SUCCEEDED(device_->CreateQueryHeap(&q,IID_PPV_ARGS(&timingHeap_)))) {
@@ -4333,7 +4688,19 @@ bool LiveRenderer::capture_bmp(em2dx::render_ipc::ShmTransport& shm,
                 colors_.replenish(device_,memoryAdapter_.Get(),textureOptions_.budget()-filteredMipBytes_,textureOptions_.budget());
         }
     }
+    const bool canPipeline=resident && draws_issued && !out_bmp && !replay && !sample &&
+        !countSurfaces_ && !timed && stagedIds_.empty() && stagingUsed_==0 &&
+        !addedMeshes && !addedTextures && lastReclaimView_==filteredMipView_;
+    if (canPipeline) {
+        const UINT64 v=++fence_value_;
+        if (FAILED(queue_->Signal(fence_.Get(),v))) { queue_failed_=true; return false; }
+        frame_fence_values_[slot]=v;
+        frame_cb_idx_=(frame_cb_idx_+1)%kMaxFrameBuffers;
+        return true;
+    }
     if (!wait_idle()) return false;
+    memset(frame_fence_values_,0,sizeof(frame_fence_values_));
+    frame_cb_idx_=(frame_cb_idx_+1)%kMaxFrameBuffers;
 
     const auto t3=Clock::now();
     // A streaming level can retain its texture IDs across rooms. Reclaim

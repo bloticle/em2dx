@@ -31,6 +31,7 @@
 !/tools/check_boss_rolls.py
 !/tools/audit_coop_encounters.py
 !/tools/check_options.py
+!/tools/check_motion_lows.py
 !/tools/options_session.py
 !/tools/ground_report.py
 !/tools/ground_bias_report.py

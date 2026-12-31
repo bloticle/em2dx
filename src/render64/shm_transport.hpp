@@ -2,8 +2,16 @@
 #include "render_ipc.hpp"
 #include <windows.h>
 #include <cstdint>
+#include <string>
 
 namespace em2dx::render_ipc {
+
+// A helper that outlives its game must not lend its allocation cursors,
+// response events or draw IDs to the next producer.
+inline std::wstring sessionName(const wchar_t* base,DWORD pid) {
+    if (!pid) return base;
+    return std::wstring(base)+L"_"+std::to_wstring(pid);
+}
 
 constexpr wchar_t kShmName[] = L"Local\\EM2DX_SceneIPC_v13";
 
@@ -96,6 +104,8 @@ public:
 
     // Late work may signal ready after a newer submission. Only consume
     // the image and status published for the requested sequence.
+    enum class Reply { Ready, Late, Failed };
+    Reply await_frame(uint32_t request,bool first) const;
     bool await_response(uint32_t request, DWORD timeout_ms) const;
     void respond(uint32_t request, bool success);
 

@@ -23,9 +23,11 @@ static HMODULE runtime() {
 #include <cstring>
 class Factory final : public IDirect3D9 {
     IDirect3D9* api;
+    IDirect3D9* fallbackApi=nullptr;
+    bool translated=false;
     LONG refs=1;
 public:
-    explicit Factory(IDirect3D9* impl):api(impl){}
+    explicit Factory(IDirect3D9* impl,bool is9On12=false):api(impl),translated(is9On12){}
     HRESULT WINAPI QueryInterface(REFIID id,void** ptr) override {
         if (!ptr) return E_POINTER;
         if (id==__uuidof(IUnknown) || id==__uuidof(IDirect3D9)) {
@@ -36,7 +38,11 @@ public:
     ULONG WINAPI AddRef() override {return InterlockedIncrement(&refs);}
     ULONG WINAPI Release() override {
         LONG count=InterlockedDecrement(&refs);
-        if (!count) { api->Release(); delete this; }
+        if (!count) {
+            if (fallbackApi) fallbackApi->Release();
+            api->Release();
+            delete this;
+        }
         return count;
     }
     HRESULT WINAPI RegisterSoftwareDevice(void* pInitializeFunction) override {return api->RegisterSoftwareDevice(pInitializeFunction);}
@@ -96,12 +102,56 @@ public:
             }
             if (sync==0 || sync==1) {
                 auto copy=*pp;
+                if (copy.Windowed) copy.FullScreen_RefreshRateInHz=0;
                 copy.PresentationInterval=sync?D3DPRESENT_INTERVAL_ONE:D3DPRESENT_INTERVAL_IMMEDIATE;
+                if (!sync && copy.SwapEffect==D3DSWAPEFFECT_DISCARD && copy.BackBufferCount<3)
+                    copy.BackBufferCount=3;
                 auto hr=api->CreateDevice(adapter,type,hwnd,flags,&copy,out);
                 if (SUCCEEDED(hr)) { *pp=copy; return hr; }
+                if (copy.BackBufferCount!=pp->BackBufferCount) {
+                    copy.BackBufferCount=pp->BackBufferCount;
+                    hr=api->CreateDevice(adapter,type,hwnd,flags,&copy,out);
+                    if (SUCCEEDED(hr)) { *pp=copy; return hr; }
+                }
+                // Retry without MSAA for Borderless / D3D9On12 combinations that reject multisampling.
+                if (copy.MultiSampleType!=D3DMULTISAMPLE_NONE) {
+                    copy.MultiSampleType=D3DMULTISAMPLE_NONE;
+                    copy.MultiSampleQuality=0;
+                    hr=api->CreateDevice(adapter,type,hwnd,flags,&copy,out);
+                    if (SUCCEEDED(hr)) { *pp=copy; return hr; }
+                }
             }
         }
-        return api->CreateDevice(adapter,type,hwnd,flags,pp,out);
+        D3DPRESENT_PARAMETERS sanitized{};
+        D3DPRESENT_PARAMETERS* active=pp;
+        if (pp && pp->Windowed && pp->FullScreen_RefreshRateInHz!=0) {
+            sanitized=*pp;
+            sanitized.FullScreen_RefreshRateInHz=0;
+            active=&sanitized;
+        }
+        HRESULT hr=api->CreateDevice(adapter,type,hwnd,flags,active,out);
+        if (SUCCEEDED(hr)) {
+            if (active==&sanitized && pp) *pp=sanitized;
+            return hr;
+        }
+        // If D3D9On12 CreateDevice fails (e.g., Borderless Fullscreen on certain NVIDIA/Intel
+        // drivers), fall back to native D3D9 instead of letting the game silently exit.
+        if (translated && type==D3DDEVTYPE_HAL) {
+            auto lib=runtime();
+            auto make=lib?reinterpret_cast<decltype(&Direct3DCreate9)>(GetProcAddress(lib,"Direct3DCreate9")):nullptr;
+            if (make) {
+                if (!fallbackApi) fallbackApi=make(D3D_SDK_VERSION);
+                if (fallbackApi) {
+                    HRESULT nativeHr=fallbackApi->CreateDevice(adapter,type,hwnd,flags,active,out);
+                    if (SUCCEEDED(nativeHr)) {
+                        presentation.Reset();
+                        if (active==&sanitized && pp) *pp=sanitized;
+                        return nativeHr;
+                    }
+                }
+            }
+        }
+        return hr;
     }
 };
 namespace {
@@ -122,7 +172,15 @@ bool previousIntroStalled(const wchar_t* path) {
             translated=false;
             consecutive=0;
         } else if(translated && strstr(line,"DX9_BRIDGE: frame=")) {
-            consecutive=strstr(line," draws=6 rec=0 tris=12 ")?consecutive+1:0;
+            unsigned draws=0,rec=0,tris=0;
+            bool stalled=strstr(line," draws=6 rec=0 tris=12 ")!=nullptr;
+            if(!stalled) {
+                if(const char* d=strstr(line," draws=")) {
+                    if(sscanf(d," draws=%u rec=%u tris=%u",&draws,&rec,&tris)==3 &&
+                       draws<=12 && rec==0 && tris<=64) stalled=true;
+                }
+            }
+            consecutive=stalled?consecutive+1:0;
         }
     }
     fclose(f);
@@ -172,6 +230,7 @@ extern "C" DWORD WINAPI EM2DXBootReady() {
 }
 
 extern "C" IDirect3D9* WINAPI Direct3DCreate9(UINT sdk) {
+    SetEnvironmentVariableW(L"OPENSSL_ia32cap", nullptr);
     auto lib=runtime();
     if(!lib) return nullptr;
 #if defined(EM2DX_NET_TEST)
@@ -206,11 +265,11 @@ extern "C" IDirect3D9* WINAPI Direct3DCreate9(UINT sdk) {
             opt.NumQueues=1;
             if (auto* factory=make(sdk,&opt,1)) {
                 presentation=queue;
-                return new Factory(factory);
+                return new Factory(factory,true);
             }
             opt={}; opt.Enable9On12=TRUE;
         }
-        if (make) if (auto* factory=make(sdk,&opt,1)) return new Factory(factory);
+        if (make) if (auto* factory=make(sdk,&opt,1)) return new Factory(factory,true);
     }
     auto make=reinterpret_cast<decltype(&Direct3DCreate9)>(GetProcAddress(lib,"Direct3DCreate9"));
     auto* factory=make?make(sdk):nullptr;

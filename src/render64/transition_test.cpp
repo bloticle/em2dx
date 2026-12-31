@@ -692,6 +692,16 @@ int test_transitions(ID3DBlob* vs,ID3DBlob* ps,const char* samples) {
     shm.respond(5,true);
     ResetEvent(shm.ready());
     if (!shm.await_response(5,0) || shm.await_response(6,0)) return 20;
+    using Reply=ShmTransport::Reply;
+    std::thread cold([&] { Sleep(320); shm.respond(6,true); });
+    const auto startup=shm.await_frame(6,true);
+    cold.join();
+    if(startup!=Reply::Ready || shm.await_frame(7,false)!=Reply::Late) return 20;
+    shm.respond(7,true);
+    shm.respond(8,false);
+    if(shm.await_frame(8,false)!=Reply::Failed) return 20;
+    shm.respond(9,true);
+    if(shm.await_frame(9,false)!=Reply::Ready) return 20;
     int polls=0;
     if (wait_completion(shm.ready(),2,[&] {
             return ++polls==1?Completion::Pending:Completion::Ready;

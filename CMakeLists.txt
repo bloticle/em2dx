@@ -36,3 +36,8 @@ if(EM2DX_BUILD_RENDER64 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
         target_compile_options(em2dx_fluid_lights_test PRIVATE /UNDEBUG)
     endif()
 endif()
+
+if(EM2DX_BUILD_TESTS)
+    add_executable(em2dx_vertex_packet_test tests/vertex_packet_test.cpp)
+    add_test(NAME em2dx_vertex_packet COMMAND em2dx_vertex_packet_test)
+endif()

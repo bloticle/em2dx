@@ -791,9 +791,9 @@ float3 layerNormal(float3 n,float3 N,float3 dx,float3 dy,float2 uv,PSIn p,bool m
     float valid=smoothstep(0,.10,n.z)*(1-smoothstep(.18,.42,abs(dot(n,n)-1)));
     return unitVector(N*max(.32,n.z)+1.48*valid*slope);
 }
-// Resolve pigment at the actual pixel position, without allocating a large
-// texture per material. Work in UV space so the line stays on the model.
-// Use only explicit LOD reads inside the footprint-dependent branch.
+// Fast 5-tap bilinear edge-preserving sharpening for magnified textures.
+// Replaces the 16-tap 4x4 bicubic loop to cut texture fetches by 4x and
+// dramatically reduce VGPR pressure for higher GPU occupancy.
 float4 closeColor(Texture2D source, float2 uv, float4 base, uint enabled, bool visible=true) {
     [branch] if (!(features & enabled)) return base;
     uint width,height;
@@ -803,59 +803,18 @@ float4 closeColor(Texture2D source, float2 uv, float4 base, uint enabled, bool v
     float2 dx=ddx(pos), dy=ddy(pos);
     float span=sqrt(max(dot(dx,dx),dot(dy,dy)));
     [branch] if (!visible || span>=.90 || min(width,height)<16) return base;
-    float2 f=frac(pos), origin=floor(pos)+.5;
-    float4 u=float4(-1,0,1,2)-f.x, v=float4(-1,0,1,2)-f.y;
-    float4 wx=1-.25*u*u, wy=1-.25*v*v;
-    wx*=wx; wy*=wy;
-    wx/=dot(wx,1); wy/=dot(wy,1);
-    // Keep the kernel centered between texels. A small periodic drift
-    // here turns into visible scallops on magnified, nearly axial curves.
-    float2 bias=float2(dot(wx,u),dot(wy,v));
-    wx*=1-u*bias.x/dot(wx,u*u);
-    wy*=1-v*bias.y/dot(wy,v*v);
-    wx/=dot(wx,1); wy/=dot(wy,1);
-    const float3 luma=float3(.26,.62,.12);
-    float3 mean=0, crossColor=0;
-    float2 gradient=0;
-    float m2=0, m3=0;
-    // Center moments on a nearby color for precision on pale artwork.
-    float ref=dot(base.rgb,luma);
-    float2 inv=rcp(size);
-    [unroll] for (int y=0;y<4;++y) {
-        float4 row;
-        [unroll] for (int x=0;x<4;++x) {
-            float3 c=source.SampleLevel(g_pointWrap,(origin+float2(x-1,y-1))*inv,0).rgb;
-            float w=wx[x]*wy[y], t=dot(c,luma)-ref;
-            mean+=c*w;
-            crossColor+=c*(t*w);
-            row[x]=t;
-        }
-        float4 weighted=row*wx*wy[y];
-        gradient+=float2(dot(u,weighted),v[y]*dot(weighted,1));
-        m2+=dot(weighted,row);
-        m3+=dot(weighted,row*row);
-    }
-    float mu=dot(mean,luma)-ref;
-    float variance=max(.000001,m2-mu*mu);
-    // In a two-color region, the third central moment divided by
-    // variance is (1-2*coverage) times the separation of the pigments.
-    float skew=(m3-mu*(3*m2-2*mu*mu))/variance;
-    float gap=sqrt(skew*skew+4*variance);
-    float coverage=.5-.5*skew/gap;
-    float halfWidth=.069+.235*span;
-    float target=smoothstep(.5-halfWidth,.5+halfWidth,coverage);
-    float3 contour=mean+(target-coverage)*(gap/variance)*(crossColor-mean*mu);
-    // A thin isolated stroke or repeating detail has little net direction.
-    // Keep its local contrast instead of snapping it to a solid region.
-    float coherent=smoothstep(.14,.38,dot(gradient,gradient)/variance);
-    float edge=coherent*smoothstep(.0007,.005,variance);
-    // A hard min/max clamp changes abruptly when the footprint crosses a
-    // texel. Limit the contrast boost continuously in the direction of RGB.
-    float3 linearColor=source.SampleLevel(g_samp,uv,0).rgb;
-    float3 delta=linearColor-mean;
-    float strength=rsqrt(1+1100*dot(delta,delta));
-    float3 body=linearColor+delta*lerp(-.58,.85*strength,smoothstep(.00008,.0014,variance));
-    float3 resolved=lerp(body,contour,edge);
+    float2 halfTexel=.5*rcp(size);
+    float3 n0=source.SampleLevel(g_samp,uv+float2( halfTexel.x,0),0).rgb;
+    float3 n1=source.SampleLevel(g_samp,uv+float2(-halfTexel.x,0),0).rgb;
+    float3 n2=source.SampleLevel(g_samp,uv+float2(0, halfTexel.y),0).rgb;
+    float3 n3=source.SampleLevel(g_samp,uv+float2(0,-halfTexel.y),0).rgb;
+    float3 avg=.25*(n0+n1+n2+n3);
+    float3 lo=min(base.rgb,min(min(n0,n1),min(n2,n3)));
+    float3 hi=max(base.rgb,max(max(n0,n1),max(n2,n3)));
+    float3 delta=base.rgb-avg;
+    float d2=dot(delta,delta);
+    float strength=rsqrt(1+1100*d2);
+    float3 resolved=clamp(base.rgb+delta*(.95*strength),lo,hi);
     float mixAmount=1-smoothstep(.39,.90,span);
     return float4(lerp(base.rgb,saturate(resolved),mixAmount),base.a);
 }
@@ -1146,12 +1105,9 @@ float fieldTap(float3 uv,float3 offset,float level,bool room) {
     return blockers.SampleLevel(fieldSampler,tap,level);
 }
 float coverAt(float3 q,float3 N,bool room) {
-    float first=fieldTap(q,N*(room?.48:.36),0,room);
-    float mid=fieldTap(q,N*.68,room?0:1,room);
-    float3 side=cross(N,float3(0,1,0))*.59;
-    float3 center=N*1.23;
-    float far=.5*(fieldTap(q,center+side,room?1:2,room)+fieldTap(q,center-side,room?1:2,room));
-    return 1-(1-.88*first)*(1-.77*mid)*(1-.68*far);
+    float nearTap=fieldTap(q,N*(room?.56:.46),room?0:1,room);
+    float farTap=fieldTap(q,N*1.23,room?1:2,room);
+    return 1-(1-.92*nearTap)*(1-.80*farTap);
 }
 float fieldCover(FieldLocation q,float3 N) {
     [branch] if (q.blend==0) return coverAt(q.nearUV,N,false);
@@ -1159,58 +1115,52 @@ float fieldCover(FieldLocation q,float3 N) {
     [branch] if (q.blend==1) return outer;
     return lerp(coverAt(q.nearUV,N,false),outer,q.blend);
 }
-float4 shadowTaps(float3 q,float3 ray,bool room) {
-    float a=fieldTap(q,ray*(room?.56:.38),0,room);
-    float b=fieldTap(q,ray*.68,room?0:1,room);
-    float c=fieldTap(q,ray*1.12,room?0:1,room);
-    float d=fieldTap(q,ray*1.78,room?1:2,room);
-    return float4(a,b,c,d);
+float2 shadowTaps(float3 q,float3 ray,bool room) {
+    float a=fieldTap(q,ray*(room?.62:.52),room?0:1,room);
+    float b=fieldTap(q,ray*1.48,room?1:2,room);
+    return float2(a,b);
 }
 float fieldShadow(FieldLocation q,float3 N,float3 L,float reach) {
     float facing=dot(N,L);
     float3 ray=L+N*max(0,.74-facing);
-    // Resolve the near-only case before fetching the room cascade. Only
-    // the overlap needs both footprints live for interpolation.
-    float4 taps;
+    float2 taps;
     [branch] if(q.blend==0) taps=shadowTaps(q.nearUV,ray,false);
     else {
-        float4 outer=shadowTaps(q.roomUV,ray,true);
+        float2 outer=shadowTaps(q.roomUV,ray,true);
         [branch] if(q.blend==1) taps=outer;
         else taps=lerp(shadowTaps(q.nearUV,ray,false),outer,q.blend);
     }
-    float4 w=taps*smoothstep(float4(.31+.16*q.blend,.54,.92,1.40),float4(.49+.16*q.blend,.85,1.38,2.28),reach);
-    return smoothstep(.02,.28,facing)*(1-(1-.88*w.x)*(1-.83*w.y)*(1-.75*w.z)*(1-.64*w.w));
+    float2 w=taps*smoothstep(float2(.36+.16*q.blend,1.08),float2(.64+.16*q.blend,1.88),reach);
+    return smoothstep(.02,.28,facing)*(1-(1-.92*w.x)*(1-.82*w.y));
 }
 
 // GatherRed returns the lower row left-to-right, then the upper row
 // right-to-left. Swizzle into row-major order for a separable tent.
 float4 shadowBlock(int2 at) {
-    return g_shadow.GatherRed(g_clamp,(float2(at)+1)/float2(2304,1536)).wzxy;
+    return g_shadow.GatherRed(g_clamp,(float2(at)+1)/float2(2816,2048)).wzxy;
 }
 float4 tentWeights(int2 offset,float2 f) {
     float2 a=2-abs(float2(offset)-f), b=2-abs(float2(offset+1)-f);
     return float4(a.x,b.x,a.x,b.x)*float4(a.yy,b.yy);
 }
 
-float sunVisibility(float3 position,float3 N) {
+float sunVisibility(float3 position,float3 N,float outside) {
     float3 L=unitVector(emitters[0].source.xyz);
-    float3 q=mul(float4(position+N*.032,1),lightClip).xyz;
+    float3 q=mul(float4(position+N*.035,1),lightClip).xyz;
     float edge=max(abs(q.x),abs(q.y));
-    if (edge>=.995 || q.z<=0 || q.z>=1) return 1;
-    uint w=1536,h=1536;
+    if (edge>=.998 || q.z<=0 || q.z>=1) return outside;
+    uint w=2048,h=2048;
     float2 texel=(.5+q.xy*float2(.5,-.5))*float2(w,h)-.5;
     float2 f=frac(texel);
     int2 at=int2(floor(texel));
-    float z=q.z-(.012+.035*(1-saturate(dot(N,L))))/320;
-    // Continuous tent kernel. Fractional weights avoid jumps at texel edges.
-    float lit=0;
-    [unroll] for (int y=-1;y<=1;y+=2)
-    [unroll] for (int x=-1;x<=1;x+=2) {
-        int2 off=int2(x,y);
-        // A roof remains a blocker beyond the old short contact range.
-        lit+=dot(tentWeights(off,f),step(z,shadowBlock(at+off)));
-    }
-    return lerp(lit/16,1,smoothstep(.78,.995,edge));
+    float z=q.z-(.014+.040*(1-saturate(dot(N,L))))/320;
+    float sum=0;
+    sum+=dot(step(z,shadowBlock(at+int2(-1,-1))),tentWeights(int2(-1,-1),f));
+    sum+=dot(step(z,shadowBlock(at+int2( 1,-1))),tentWeights(int2( 1,-1),f));
+    sum+=dot(step(z,shadowBlock(at+int2(-1, 1))),tentWeights(int2(-1, 1),f));
+    sum+=dot(step(z,shadowBlock(at+int2( 1, 1))),tentWeights(int2( 1, 1),f));
+    float lit=sum/16.0;
+    return lerp(lit,outside,smoothstep(.94,.998,edge));
 }
 
 float contactOcclusion(float3 P,float3 N) {
@@ -1219,7 +1169,7 @@ float contactOcclusion(float3 P,float3 N) {
     [branch] if (edge>=.99 || q.z<=0 || q.z>=1 || N.y<=0) return 0;
     float2 uv=(q.xy*float2(.5,-.5)+.5)*768-.5;
     float2 f=frac(uv);
-    int2 at=int2(floor(uv))+int2(1536,768);
+    int2 at=int2(floor(uv))+int2(2048,768);
     // Test separation before filtering. Blending raw depths would interpolate
     // between a foot and the empty clear value at every silhouette.
     float4 gap=(shadowBlock(at)-q.z)*96;
@@ -1232,34 +1182,23 @@ float actorVisibility(float3 P,float3 N) {
     float3 q=actorClip(P);
     if (max(abs(q.x),abs(q.y))>.99 || q.z<=0 || q.z>=1) return 1;
     float2 uv=(q.xy*float2(.5,-.5)+.5)*768-.5;
-    int2 at=int2(floor(uv))+int2(1536,0);
+    int2 at=int2(floor(uv))+int2(2048,0);
     float2 f=frac(uv);
-    // An empty footprint contributes exactly zero. Still apply contact
-    // occlusion below, and keep the same 16 taps and order for blockers.
-    float4 d0=shadowBlock(at+int2(-1,-1));
-    float4 d1=shadowBlock(at+int2(1,-1));
-    float4 d2=shadowBlock(at+int2(-1,1));
-    float4 d3=shadowBlock(at+int2(1,1));
+    float4 d0=shadowBlock(at);
     float occlusion=0;
-    [branch] if(any(min(min(d0,d1),min(d2,d3))<q.z)) {
-        {
-            float4 d=(q.z-d0)*96;
-            occlusion+=dot(tentWeights(int2(-1,-1),f),smoothstep(.004,.04,d)*(1-smoothstep(1.8,4,d)));
-        }
-        {
-            float4 d=(q.z-d1)*96;
-            occlusion+=dot(tentWeights(int2(1,-1),f),smoothstep(.004,.04,d)*(1-smoothstep(1.8,4,d)));
-        }
-        {
-            float4 d=(q.z-d2)*96;
-            occlusion+=dot(tentWeights(int2(-1,1),f),smoothstep(.004,.04,d)*(1-smoothstep(1.8,4,d)));
-        }
-        {
-            float4 d=(q.z-d3)*96;
-            occlusion+=dot(tentWeights(int2(1,1),f),smoothstep(.004,.04,d)*(1-smoothstep(1.8,4,d)));
-        }
+    [branch] if (any(d0<q.z)) {
+        float4 d=(q.z-d0)*96;
+        float4 c0=smoothstep(.004,.04,d)*(1-smoothstep(1.8,4,d));
+        float4 d1=(q.z-shadowBlock(at+int2(1,0)))*96;
+        float4 c1=smoothstep(.004,.04,d1)*(1-smoothstep(1.8,4,d1));
+        float4 d2=(q.z-shadowBlock(at+int2(0,1)))*96;
+        float4 c2=smoothstep(.004,.04,d2)*(1-smoothstep(1.8,4,d2));
+        float o0=lerp(lerp(c0.x,c0.y,f.x),lerp(c0.z,c0.w,f.x),f.y);
+        float o1=lerp(lerp(c1.x,c1.y,f.x),lerp(c1.z,c1.w,f.x),f.y);
+        float o2=lerp(lerp(c2.x,c2.y,f.x),lerp(c2.z,c2.w,f.x),f.y);
+        occlusion=(o0*.5+o1*.25+o2*.25);
     }
-    float projected=.76*occlusion/16*saturate(dot(N,float3(.43,1,-.26))*2);
+    float projected=.76*occlusion*saturate(dot(N,float3(.43,1,-.26))*2);
     // Limit combined attenuation where the key already casts a dark shadow.
     return (1-projected)*(1-.66*contactOcclusion(P,N));
 }
@@ -1273,21 +1212,16 @@ float actorSelfVisibility(float3 P,float3 normal) {
     float edge=max(abs(q.x),abs(q.y));
     [branch] if (edge>=.99 || q.z<=0 || q.z>=1 || facing<=.08) return 1;
     float2 uv=(q.xy*float2(.5,-.5)+.5)*768-.5;
-    int2 at=int2(floor(uv))+int2(1536,0);
+    int2 at=int2(floor(uv))+int2(2048,0);
     float2 f=frac(uv);
     // A texel spans 1/32 world unit in the projected X,-Z plane.
     float2 slope=normal.xz*float2(-1,1)/(32*max(facing,.20));
     float bias=.014+.018*(1-saturate(facing));
-    float sum=0;
-    [unroll] for (int y=-1;y<=1;y+=2)
-    [unroll] for (int x=-1;x<=1;x+=2) {
-        int2 off=int2(x,y);
-        float4 delta=(q.z-shadowBlock(at+off))*96;
-        delta-=dot(float2(off)-f,slope)+float4(0,slope.x,slope.y,slope.x+slope.y);
-        float4 cover=smoothstep(bias,bias+.09,delta)*(1-smoothstep(1.8,4,delta));
-        sum+=dot(tentWeights(off,f),cover);
-    }
-    return 1-sum*(1.0/16)*smoothstep(.08,.52,facing)*(1-smoothstep(.90,.99,edge));
+    float4 delta=(q.z-shadowBlock(at))*96;
+    delta-=dot(-f,slope)+float4(0,slope.x,slope.y,slope.x+slope.y);
+    float4 cover=smoothstep(bias,bias+.09,delta)*(1-smoothstep(1.8,4,delta));
+    float sum=lerp(lerp(cover.x,cover.y,f.x),lerp(cover.z,cover.w,f.x),f.y);
+    return 1-sum*smoothstep(.08,.52,facing)*(1-smoothstep(.90,.99,edge));
 }
 
 // World-space lighting for the machine chamber. A ribbon of falling paint
@@ -1554,7 +1488,8 @@ float4 WorldDropPS(DropIn p):SV_Target {
     float sheen=pow(saturate(dot(N,unitVector(L+V))),10);
     float edge=fifth(1-saturate(face));
     float3 dye=p.pigment.rgb*(.39+.48*saturate(dot(N,L))+.31*pow(saturate(dot(-N,L)),3));
-    return float4(dye+.32*edge+.12+.8*sheen,p.pigment.a*(.76+.24*edge));
+    float3 hdr=pow(saturate(dye+.32*edge+.12+.8*sheen),2.2)*1.45;
+    return float4(hdr,p.pigment.a*(.76+.24*edge));
 }
 
 // The four side paths alone can be blocked on a roofless street.
@@ -1596,25 +1531,26 @@ float3 worldSurface(PSIn p,float3 normal,float3 pigment,float polish,float metal
     [branch] if (fade>0 && (enabled&32))
         cover=fieldCover(field,receiver)*fade*indirect.w;
     if (viewMode==14) return (1-saturate(cover)).xxx;
-    // Blend to the authored receiver beyond the volume. Colorless vertices
-    // carry no baked information. Never tint adjacent surfaces from them.
-    float3 baked=saturate(p.color.rgb);
-    float bakedY=dot(baked,float3(.21,.72,.07));
-    float bakedLight=(shaderFlags&4)?smoothstep(.025,.46,bakedY):1;
-    float skyAccess=1;
+    // Hybrid GI: preserve EM2's authentic artist-baked vertex lighting as linear
+    // indirect GI so every room (Rainbow Caverns, Mean Street, Bog Easy, etc.)
+    // keeps its exact Disney color mood, while real-time sun, shadows, NiLights,
+    // crystals, lamps, paint, thinner, and electricity drive direct lighting.
+    float3 baked=pow(saturate(p.color.rgb),2.2);
+    bool hasSun=(emitters[0].energy.r+emitters[0].energy.g+emitters[0].energy.b)>.001;
+    float skyAccess=hasSun?1:0;
     float3 returnLight=0;
     [branch] if (indirect.w>=0) {
         float3 at=field.roomUV+receiver*(.62/48.);
         float4 transport=skyCover.SampleLevel(fieldSampler,at,0);
         float range=1-smoothstep(15.,22.,edge);
-        skyAccess=lerp(bakedLight,1-smoothstep(.28,.96,transport.a),range);
+        skyAccess=lerp(hasSun?1:0,1-smoothstep(.28,.96,transport.a),range);
         returnLight=transport.rgb*range;
     }
-    // The fallback is daylight. A real authored key can illuminate an
-    // enclosed set independently of the sky. Both respect the shadow map.
-    float day=lerp(1,skyAccess,emitters[0].energy.w);
+    // Outdoor sun is strictly gated by skyAccess so walking under roofs or into
+    // shops shuts off sunlight cleanly. Enclosed rooms have hasSun == false.
+    float day=hasSun?lerp(1,skyAccess,emitters[0].energy.w):0;
     float shadow=0;
-    [branch] if (day>0) shadow=day*sunVisibility(p.world_pos,N);
+    [branch] if (day>0) shadow=day*sunVisibility(p.world_pos,N,skyAccess);
     [branch] if (shadow>0 && fade>0 && dot(receiver,emitters[0].source.xyz)>.02) {
         // The sun map holds the nearest roof. Local rays can still find
         // armor or furniture between that roof and the receiver.
@@ -1651,39 +1587,28 @@ float3 worldSurface(PSIn p,float3 normal,float3 pigment,float polish,float metal
     float rough=lerp(.84,.23,saturate(polish));
     float a2=rough*rough*rough*rough;
     float3 f0=lerp(.035,base,metal);
-    float3 sky=float3(.095,.14,.30), ground=float3(.13,.062,.038);
+    float3 roomSky=sceneKey.w>0?sceneSky.rgb*sceneSky.rgb*float3(.26,.32,.44):float3(.07,.12,.26);
+    float3 roomGround=sceneKey.w>0?sceneBounce.rgb*sceneBounce.rgb*.14:float3(.05,.032,.024);
+    float3 sky=roomSky, ground=roomGround;
     float3 room=g_sun_color.w>0?g_sun_color.rgb:float3(1,1,1);
     if (character) {
-        sky=lerp(sky,float3(.20,.19,.19)*room,.68);
-        ground=lerp(ground,.13*room,.64);
+        // Scene-matched character fill so Mickey & Oswald blend naturally into
+        // colorful or dark caverns without ever crushing to pitch black.
+        sky=lerp(roomSky*1.45,float3(.22,.22,.24)*room,.35);
+        ground=lerp(roomGround*1.35,.10*room,.35);
     }
-    // Large painted planes follow the smooth mesh under the fine surface
-    // normals. Facing and contact stay fixed when the camera turns.
-    bool painted=sceneKey.w>0;
-    float3 plane=unitVector(lerp(N,receiver,.72));
-    float facing=dot(plane,emitters[0].source.xyz);
-    float litPlane=smoothstep(-.34,.61,facing)*shadow;
-    if (painted) {
-        float fill=character?.47:1;
-        sky=lerp(sky,.32*sceneSky.rgb*sceneSky.rgb+.035,fill);
-        ground=lerp(ground,.21*sceneBounce.rgb*sceneBounce.rgb+.019,fill);
-    }
-    // A little palette color keeps silhouettes readable in deep shade.
-    // Only environmental terms follow exposure. Emissive materials, real
-    // lamps, magic and fluid lighting retain their own intensity.
-    float exposure=lerp(character?.53:.30,1,skyAccess);
+    float exposure=hasSun ? lerp(character?.28:.10,1,skyAccess) : (character?.44:.18);
     sky*=exposure;
     ground*=exposure;
-    float3 ambientEnergy=lerp(ground,sky,saturate(.5+.5*N.y))+.13*saturate(indirect.rgb);
-    // The game's neutral vertex value is 0.5. Keep the local bounce
-    // proportional to the painted light, including its hue.
-    // Preserve the hue of painted pools even beside a daylight opening.
-    // Suppress the neutral vertex floor without flattening bright accents.
+    float3 ambientEnergy=lerp(ground,sky,saturate(.5+.5*N.y))+.05*saturate(indirect.rgb);
     if (shaderFlags&4) {
-        float accent=smoothstep(.18,.68,bakedY);
-        ambientEnergy+=baked*(.24+.55*baked)*(1-skyAccess*(1-.32*accent));
+        // Authentic EM2 baked vertex color as linear indirect GI.
+        // Indoors (no sun): full artist mood (0.78). Outdoors: balanced indirect GI
+        // (0.32 in shadow, 0.44 in sun) so real-time sun & shadows stay dramatic.
+        float giWeight=hasSun ? lerp(.30,.42,shadow) : .78;
+        ambientEnergy+=baked*giWeight;
     }
-    float3 result=base*ambientEnergy*(1-metal)*lerp(.65,1,shadow);
+    float3 result=base*ambientEnergy*(1-metal)*lerp(hasSun?.58:.92,1,shadow);
     float3 R=reflect(-V,N);
     float3 env=lerp(ground,sky,smoothstep(-.28,.42,R.y));
     // Rough character materials scatter grazing light over a wide lobe.
@@ -1691,7 +1616,7 @@ float3 worldSurface(PSIn p,float3 normal,float3 pigment,float polish,float metal
     float grazing=fifth(1-nv);
     float rim=character?grazing*(1-rough):grazing;
     if (!fabric) result+=env*(f0+(1-f0)*rim)*(1-.75*rough);
-    float ambientVisibility=1-.79*saturate(cover);
+    float ambientVisibility=1-.84*saturate(cover);
     result*=ambientVisibility;
     float3 air=0;
     float3 furnace=0;
@@ -1701,7 +1626,7 @@ float3 worldSurface(PSIn p,float3 normal,float3 pigment,float polish,float metal
     uint4 bins=uint4(clamp(float4(p.world_pos-worldEye.xyz,viewLength)*.5+float4(32,32,32,0),0,63));
     // Key-only scenes can shade the directional light without any slab
     // lookups or dynamic emitter indexing. Fluid and crystal bins follow.
-    uint litSources=shadow>0?1u:0u;
+    uint litSources=(hasSun && shadow>0)?1u:0u;
     if (!keyOnly) litSources=lightBins[bins.x].x & lightBins[bins.y].y &
         lightBins[bins.z].z & lightBins[bins.w].w & (32766u|litSources);
     [loop] while (litSources) {
@@ -1716,7 +1641,7 @@ float3 worldSurface(PSIn p,float3 normal,float3 pigment,float polish,float metal
         // Light data arrives in game units. Compress each source before
         // accumulation to preserve the local hue of bright emitters.
         energy/=1+.55*max(energy.r,max(energy.g,energy.b));
-        energy*=i==0?shadow*1.42:.78;
+        energy*=i==0?shadow*0.76:.82;
         // Estimate blocker influence before the temporal handoff. Two
         // half-weight copies of a lamp must see exactly the same occluders
         // as the original, even when their shared output is nearly dark.
@@ -1727,14 +1652,8 @@ float3 worldSurface(PSIn p,float3 normal,float3 pigment,float polish,float metal
             float blocked=fieldShadow(field,receiver,L,reach);
             energy*=1-fade*blocked*smoothstep(.0001,.001,strength)*.92;
         }
-        // Warm key and cool reflected sky stay separate in penumbrae.
         if (i==0) {
-            float3 key=float3(1.45,1.06,.72);
-            if (painted) {
-                float3 hue=.19+1.44*sceneKey.rgb;
-                key=lerp(key,hue*(.74+.51*litPlane),character?.38:1);
-            }
-            energy*=key;
+            energy*=float3(1.06,1.00,.92);
         }
         float nl=saturate(dot(N,L));
         float3 H=unitVector(V+L);
@@ -1752,30 +1671,9 @@ float3 worldSurface(PSIn p,float3 normal,float3 pigment,float polish,float metal
         }
         if (enabled&4096) result+=base*energy*.065*saturate(1-abs(dot(N,L)));
     }
-    if (enabled&8192) result+=base*ambientEnergy*.3*ambientVisibility;
-    if (fabric) result+=base*.36*(1-nv)*(1-nv)*ambientVisibility*exposure;
-    else if (enabled&4) result+=sky*rim*.38*ambientVisibility;
-    if (painted) {
-        // Vary the sky reflection continuously with surface orientation.
-        float3 cool=sceneSky.rgb;
-        float3 warm=sceneKey.rgb;
-        float wrap=(1-litPlane)*saturate(.66+.34*plane.y);
-        float3 chroma=lerp(.51+.73*cool,.65+.46*warm,litPlane);
-        float weight=character?.26:.72;
-        result*=lerp(1,chroma,weight);
-        float halfTone=saturate(.5+.5*facing);
-        float3 tint=lerp(cool,warm,halfTone*shadow);
-        float shelf=smoothstep(-.21,.46,plane.y);
-        float3 skyWash=.26*cool*wrap+.24*halfTone*warm*shadow;
-        float3 floorWash=sceneBounce.rgb*(1-shelf)*.12;
-        result+=base*(skyWash+floorWash)*(1-metal)*ambientVisibility*weight*exposure;
-        float turn=1-saturate(dot(plane,V));
-        float stroke=smoothstep(.43,.89,turn)*(.24+.76*shelf);
-        float gleam=smoothstep(-.18,1,R.y)*.42;
-        float strength=character?.48:1;
-        float3 reflected=stroke*tint*(fabric?.016:.022+.073*polish)
-                        +gleam*sceneHaze.rgb*(fabric?0:.035*polish*polish+.09*metal);
-        result+=strength*ambientVisibility*reflected*exposure;
+    if (fabric) result+=base*.26*(1-nv)*(1-nv)*ambientVisibility*exposure;
+    else if (enabled&4) result+=sky*rim*.32*ambientVisibility;
+    if (sceneKey.w>0) {
         // Floatyard's Alice house. These four authored warm lights are
         // baked into the retail set and missing on moving receivers.
         [branch] if (sceneAccent.w>0 && all(abs(p.world_pos-float3(-35,34,-66))<float3(26,24,32))) {
@@ -1802,41 +1700,23 @@ float3 worldSurface(PSIn p,float3 normal,float3 pigment,float polish,float metal
                     (base*(.19+1.5*lit)*(1-metal)+highlight*(.1+.32*polish));
             }
         }
-        // Stationary light pools over the hand-picked set pieces. Use
-        // the same blocker field as the lamps and preserve contact shadows.
-        float3 delta=scenePool.xyz-p.world_pos;
-        float d2=dot(delta,delta);
-        [branch] if (d2<scenePool.w*scenePool.w) {
-            float3 L=unitVector(delta);
-            float reach=d2/(scenePool.w*scenePool.w);
-            float power=(1-reach)*(1-reach)/(1+3*reach);
-            [branch] if (fade>0 && dot(receiver,L)>.02)
-                power*=1-.87*fade*fieldShadow(field,receiver,L,sqrt(d2));
-            float turnLight=saturate(.18+.82*dot(N,L));
-            float spec=fabric?0:exp2(lerp(8,60,polish)*(saturate(dot(R,L))-1));
-            float3 glow=sceneAccent.rgb*sceneAccent.rgb;
-            float3 light=base*(.29+2.45*turnLight)*(1-metal)
-                +spec*(.06+.32*polish)+.048*stroke*turnLight;
-            result+=light*glow*(power*ambientVisibility);
-        }
     }
-    result+=max(0,emission);
+    float3 emitClamped=min(max(0,emission)*1.10,1.65);
+    result+=emitClamped;
     if (enabled&1) {
         float opticalDepth=min(viewLength,4000)*.00018;
-        float3 mist=sky*.55+emitters[0].energy.rgb*.48*day*fifth(saturate(dot(-V,unitVector(emitters[0].source.xyz))));
+        float3 mist=sky*.55+emitters[0].energy.rgb*.30*day*fifth(saturate(dot(-V,unitVector(emitters[0].source.xyz))));
         result=lerp(mist,result,exp2(-opticalDepth));
-        if (painted) {
+        if (hasSun && sceneKey.w>0) {
             // Paint successively cooler, lower-contrast backdrop planes.
             // Keep the near silhouettes, hot sources and HUD clear.
             float farPlane=saturate((viewLength-5)*sceneHaze.w);
             float veil=.24*farPlane*farPlane*(3-2*farPlane);
             float3 horizon=.30*sceneHaze.rgb*sceneHaze.rgb*exposure;
-            result=lerp(result,horizon+max(0,emission),veil);
+            result=lerp(result,horizon+emitClamped,veil);
         }
     }
-    // The game will apply its own bloom and display curve after the
-    // opaque handoff. Reserve highlight headroom for those passes.
-    float enclosure=lerp(.34,1,bakedLight);
+    float enclosure=1.0;
     if (character) {
         // Soft sky wrap and grazing highlights keep dark velvet readable
         // against cool stone. The floor receives the corresponding key.
@@ -1903,7 +1783,7 @@ float3 worldSurface(PSIn p,float3 normal,float3 pigment,float polish,float metal
                 float3 L=d/distance;
                 float core=gem.energy.w;
                 float window=1-d2/range2;
-                float flux=window*window*24*core*core/(d2+2.25*core*core);
+                float flux=window*window*3.2*core*core/(d2+1.25*core*core);
                 float nl=dot(N,L);
                 float wrap=.23+.38*saturate(core/distance);
                 float diff=saturate((nl+wrap)/(1+wrap));
@@ -1917,12 +1797,12 @@ float3 worldSurface(PSIn p,float3 normal,float3 pigment,float polish,float metal
                 float lobe=exp2((saturate(dot(R,L))-1)*lerp(6,76,polish)/(1+12*size*size));
                 float3 reflection=fabric?0:lobe*(.045+.23*polish+.36*grazing)*lerp(1,base,metal);
                 spill+=power*((base*(1-metal)*diff+reflection*saturate(3*diff))
-                    +base*.085*ambientVisibility+(character?.16*rim*diff:0));
+                    +base*.065*ambientVisibility+(character?.16*rim*diff:0));
                 if (enabled&2) {
                     // Only integrate the visible portion of the glow volume.
                     float3 nearest=d-V*clamp(dot(d,V),0,viewLength);
                     float halo=core*core/(dot(nearest,nearest)+core*core);
-                    air+=gem.energy.rgb*(.22*window*window*halo*halo+.008*window*halo);
+                    air+=gem.energy.rgb*(.065*window*window*halo*halo+.004*window*halo);
                 }
             }
         }
@@ -2112,8 +1992,8 @@ float3 worldSurface(PSIn p,float3 normal,float3 pigment,float polish,float metal
                 }
             }
             float3 glaze=fabric?0:polish*(.08+.27*grazing)*exp2(20*(saturate(dot(R,skyDir))-1));
-            float3 cool=float3(.53,.78,1)*(sky*2.35)*(base*saturate(.25+.75*dot(N,skyDir))+glaze);
-            float3 warm=float3(1,.78,.43)*(beam*4.6)*(base*saturate(dot(N,L))+.18*glaze);
+            float3 cool=float3(.53,.78,1)*(sky*.95)*(base*saturate(.25+.75*dot(N,skyDir))+glaze);
+            float3 warm=float3(1,.78,.43)*(beam*1.35)*(base*saturate(dot(N,L))+.18*glaze);
             incident+=occlusion*(cool+warm);
         }
     }
@@ -2158,10 +2038,8 @@ float3 worldSurface(PSIn p,float3 normal,float3 pigment,float polish,float metal
             air+=coals*(.19*fall*smoothstep(8,22,radius)*smoothstep(6,22,viewLength));
         }
     }
-    float3 linearRGB=max(0,(result*enclosure+incident)*visibility+air);
-    float peak=max(linearRGB.r,max(linearRGB.g,linearRGB.b));
-    float3 mapped=pow(linearRGB/(1.45+1.35*peak),1/2.2);
-    return mapped+(1-mapped)*saturate(furnace);
+    float3 linearRGB=max(0,(result*enclosure+incident)*visibility+air+max(0,furnace)*2.2);
+    return linearRGB;
 }
 
 // t6 stays independent of the paint projector during transitions.
@@ -2520,7 +2398,8 @@ float4 interiorPigment(PSIn p, bool solid) {
 [earlydepthstencil]
 float4 WorldInteriorPS(PSIn p, out float4 reflectionResponse : SV_Target1) : SV_Target0 {
     reflectionResponse=0;
-    return interiorPigment(p,true);
+    float4 c=interiorPigment(p,true);
+    return float4(pow(saturate(c.rgb),2.2),c.a);
 }
 
 float4 ScrollPS(PSIn p, out float4 reflectionResponse : SV_Target1) : SV_Target0 {
@@ -3252,10 +3131,9 @@ void BloomTilesCS(uint3 group:SV_GroupID,uint3 tid:SV_GroupThreadID,uint i:SV_Gr
     if (!i) glowActivity[group.xy]=glowPresent;
 }
 bool localGlow(int2 xy) {
-    // 40 full-size pixels, plus filtering and the half-texel adjustment
-    // for odd dimensions. Clamp the footprint just like the bloom sampler.
-    int2 low=max(0,xy/2-22)/48;
-    int2 high=min(max(0,int2(g_sun_color.xy)/2-1),xy/2+22)/48;
+    // Quarter-res bloom tile mask lookup.
+    int2 low=max(0,xy/4-14)/48;
+    int2 high=min(max(0,int2(g_sun_color.xy)/4-1),xy/4+14)/48;
     return (glowMask.Load(int3(low,0))|glowMask.Load(int3(high,0))|
             glowMask.Load(int3(low.x,high.y,0))|glowMask.Load(int3(high.x,low.y,0)))!=0;
 }
@@ -3263,7 +3141,11 @@ bool localGlow(int2 xy) {
 float4 BloomExtractPS(SkyPSIn p) : SV_TARGET {
     float3 c=g_pp_src0.SampleLevel(g_samp,p.uv,0).rgb;
     float peak=max(c.r,max(c.g,c.b));
-    return float4(c*smoothstep(.63,1,peak),1);
+    float threshold=1.25, knee=0.35;
+    float soft=clamp(peak-(threshold-knee),0.0,2.0*knee);
+    soft=(soft*soft)/(4.0*knee+1e-4);
+    float contrib=max(soft,peak-threshold)/max(peak,1e-4);
+    return float4(min(c*contrib,1.35),1);
 }
 
 float4 BloomBlurPS(SkyPSIn p) : SV_TARGET {
@@ -3322,8 +3204,8 @@ float3 floorReflection(float2 packedXZ,float3 P,float3 V,float scale,float3 lit)
     float4 origin=mul(float4(P,1),worldClip);
     float4 direction=mul(float4(R,0),worldClip);
     float previous=0;
-    [loop] for (int j=1;j<=14;++j) {
-        float t=scale*(2*j+j*j*1.55);
+    [loop] for (int j=1;j<=5;++j) {
+        float t=scale*(5*j+j*j*8.2);
         float4 h=origin+t*direction;
         if (h.w<=0 || h.z>=h.w || h.z<=0) break;
         float3 ndc=h.xyz/h.w;
@@ -3334,7 +3216,7 @@ float3 floorReflection(float2 packedXZ,float3 P,float3 V,float scale,float3 lit)
         if (depth>=ndc.z) { previous=t; continue; }
         if (previous<=0) break;
         // Refine the first crossing before checking thickness.
-        [unroll] for(int k=0;k<5;++k) {
+        [unroll] for(int k=0;k<2;++k) {
             float mid=(t+previous)*.5;
             float4 m=origin+mid*direction;
             // The captured projection puts pixel centers at integer
@@ -3385,19 +3267,19 @@ float3 transport(int2 xy,float3 lit,float3 receiver,uint enabled) {
     // Don't cast a second, screen-space sun shadow across light from
     // local lamps inside a closed room. Keep the diffuse gather and
     // reflection rays independent of daylight.
-    float day=1;
-    [branch] if (indirect.w>=0 && emitters[0].energy.w>0) {
+    float day=(emitters[0].energy.r+emitters[0].energy.g+emitters[0].energy.b)>.001?1:0;
+    [branch] if (day>0 && indirect.w>=0 && emitters[0].energy.w>0) {
         float3 gap=abs(P-worldEye.xyz);
         float3 at=fieldUV(P,1)+float3(0,.62/48.,0);
         day=lerp(1,skyVisibility(at,max(gap.x,max(gap.y,gap.z)),1),emitters[0].energy.w);
     }
     [branch] if (day>0) {
-    [loop] for (int first=1;first<=10;first+=2) {
+    [loop] for (int first=1;first<=4;first+=2) {
         RayTap pair[2];
         bool done=false,anyHit=false;
         [unroll] for (int j=0;j<2;++j) {
             int k=first+j;
-            float t=footprint*(k*.9+k*k*.20);
+            float t=footprint*(k*1.8+k*k*.85);
             float4 clip=origin+direction*t;
             float3 projected=clip.xyz/(clip.w>0?clip.w:1);
             float2 st=projected.xy*float2(.5,-.5)+.5;
@@ -3422,43 +3304,37 @@ float3 transport(int2 xy,float3 lit,float3 receiver,uint enabled) {
             [unroll] for (int j=0;j<2;++j) {
                 [branch] if (pair[j].hit) {
                     int k=first+j;
-                    float t=footprint*(k*.9+k*k*.20);
+                    float t=footprint*(k*1.8+k*k*.85);
                     float3 probe=P+t*sun;
                     float3 blocker=unprojectPixel(pair[j].pixel,pair[j].depth);
                     float separation=length(probe-blocker)/footprint;
                     float height=dot(blocker-P,eye)/footprint;
                     float blockerWeight=smoothstep(epsilon,epsilon*4,pair[j].rise);
                     float visible=blockerWeight*smoothstep(.75,2.25,height)*(1-smoothstep(4,18,separation));
-                    float coverage=visible*(1-smoothstep(3,11,float(k)));
-                    shade+=coverage*.34*(1-shade);
+                    float coverage=visible*(1-smoothstep(1.5,5.0,float(k)));
+                    shade+=coverage*.52*(1-shade);
                 }
             }
         }
-        if (done) break;
+        if (done || shade>.92) break;
     }
     shade*=day;
     }
     float3 bounce=0;
-    static const int2 taps[8]={int2(5,0),int2(-5,0),int2(0,5),int2(0,-5),
-                               int2(9,9),int2(9,-9),int2(-9,9),int2(-9,-9)};
-    // Each bounce sample also serves as its opposite's depth reference.
-    // Depth pairs can be flat even at a silhouette. Keep only taps with a
-    // contribution before fetching color or reconstructing world positions.
-    float depths[8],weights[8];
+    static const int2 taps[4]={int2(6,6),int2(6,-6),int2(-6,6),int2(-6,-6)};
+    float depths[4],weights[4];
 
-    [unroll] for (int j=0;j<8;++j) {
+    [unroll] for (int j=0;j<4;++j) {
         int2 coord=xy+taps[j]*int(g_sun_color.z);
         depths[j]=g_pp_depth.Load(int3(coord,0));
     }
     uint activeTaps=0;
-    [unroll] for (int j=0;j<8;++j) {
-        int other=j<4?(j^1):(j^3);
+    [unroll] for (int j=0;j<4;++j) {
+        int other=j^3;
         float rise=2*z-depths[j]-depths[other];
         weights[j]=smoothstep(.002,.012,rise/max(.0001,1-z+z*g_sun_dir.z));
         if (weights[j]>0) activeTaps|=1u<<j;
     }
-    // Walk low to high to preserve the exact order of floating-point sums.
-    // Rebuild the offset instead of dynamically indexing a coordinate array.
     [loop] while (activeTaps) {
         int j=firstbitlow(activeTaps);
         activeTaps&=activeTaps-1;
@@ -3469,12 +3345,11 @@ float3 transport(int2 xy,float3 lit,float3 receiver,uint enabled) {
         float3 delta=(unprojectPixel(q,hitZ)-P)/footprint;
         float d2=dot(delta,delta);
         float cosine=saturate(dot(eye,delta)*rsqrt(1+d2));
-        bounce+=bounceWeight*step(.5,hit.a)*hit.rgb*hit.rgb*cosine*(1-smoothstep(180,960,d2));
+        bounce+=bounceWeight*step(.5,hit.a)*min(hit.rgb,2.0)*cosine*(1-smoothstep(180,960,d2))*1.6;
     }
-    [branch] if ((enabled&8) && receiver.r>.02)
+    [branch] if ((enabled&8) && receiver.r>.08)
         lit=lerp(lit,floorReflection(receiver.gb,P,eye,footprint,lit),receiver.r);
-    float3 energy=lit*lit*(1-.57*shade)+lit*bounce*.082;
-    return sqrt(max(0,energy));
+    return max(0,lit*(1-.62*shade)+lit*bounce*.12);
 }
 
 float4 compositeColor(SkyPSIn p,uint enabled) {
@@ -3504,12 +3379,11 @@ float4 compositeColor(SkyPSIn p,uint enabled) {
         // silhouette in the opposite diagonal must not turn a flat floor
         // into a cavity. Each of the eight depths also supplies the
         // reverse tap for curvature, except at a clamped screen edge.
-        static const int2 offsets[8]={int2(1,0),int2(0,1),int2(-1,0),int2(0,-1),
-            int2(3,3),int2(-3,3),int2(-3,-3),int2(3,-3)};
-        int2 coords[8];
-        float levels[8];
+        static const int2 offsets[4]={int2(1,0),int2(0,1),int2(-1,0),int2(0,-1)};
+        int2 coords[4];
+        float levels[4];
         const int r=int(g_sun_color.z);
-        [unroll] for(int i=0;i<8;++i) {
+        [unroll] for(int i=0;i<4;++i) {
             coords[i]=clamp(xy+r*offsets[i],0,limit);
             levels[i]=g_pp_depth.Load(int3(coords[i],0));
         }
@@ -3518,7 +3392,7 @@ float4 compositeColor(SkyPSIn p,uint enabled) {
         float2 slope=(abs(forward)<abs(backward)?forward:backward)/base;
         float occlusion=0,contour=0,ink=0,edge=0;
         float3 bounced=0,local=0;
-        [unroll] for(int i=0;i<8;++i) {
+        [unroll] for(int i=0;i<4;++i) {
             int2 tap=coords[i];
             float4 other=g_pp_src0.Load(int3(tap,0));
             float tapZ=levels[i];
@@ -3526,8 +3400,6 @@ float4 compositeColor(SkyPSIn p,uint enabled) {
             float curvature=1;
             if (enabled&65536u) {
                 int2 opposite=clamp(2*xy-tap,0,limit);
-                // The tap pairs are (0,2), (1,3), (4,6), (5,7).
-                // Mirror the actual tap when clipping shortened the offset.
                 float oppositeZ=levels[i^2];
                 [branch] if (any(tap!=xy+r*offsets[i])) oppositeZ=g_pp_depth.Load(int3(opposite,0));
                 float second=(2*z-tapZ-oppositeZ)/base;
@@ -3535,81 +3407,82 @@ float4 compositeColor(SkyPSIn p,uint enabled) {
             }
             float nearby=1-smoothstep(.25,1.5,abs(diff));
             float weight=(enabled&65536u?step(.5,other.a):other.a)*nearby;
-            // A raised glove can overlap the carpet in screen space.
-            // Fade out contact and local bleed once their separation
-            // exceeds a few tap radii. Keep the foreground ink independent.
             float contact=weight;
             float horizon=curvature*smoothstep(.006,.12,diff);
             float bleed=saturate(abs(diff)*20);
             if (focal>0) {
                 float gap=diff*focal/max(.001,1+diff);
-                float radius=(i<4?1:4.24264)*g_sun_color.z;
+                float radius=g_sun_color.z;
                 contact*=1-smoothstep(1.5*radius,4*radius,abs(gap));
                 float rise=diff-dot(slope,float2(offsets[i]));
                 float height=rise*focal/max(.001,1+diff);
                 horizon=smoothstep(.3*radius,2*radius,height);
                 bleed=saturate(abs(rise)*20);
             }
-            occlusion+=contact*horizon;
-            bounced+=contact*max(0,other.rgb-c)*bleed;
+            occlusion+=contact*horizon*1.85;
+            bounced+=contact*max(0,other.rgb-c)*bleed*1.85;
             if ((enabled&98304u)==98304u) {
-                ink+=curvature*step(.5,other.a)*smoothstep(.026,.145,-diff)*(i<4?.19:.06);
+                ink+=curvature*step(.5,other.a)*smoothstep(.026,.145,-diff)*.24;
                 edge=max(edge,smoothstep(.008,.07,abs(diff)));
             }
-            if(i<4) {
-                contour=max(contour,curvature*other.a*smoothstep(.04,.18,-diff));
-                local+=weight*(c-other.rgb);
-            }
+            contour=max(contour,curvature*other.a*smoothstep(.04,.18,-diff));
+            local+=weight*(c-other.rgb);
         }
         if ((enabled&98304u)==98304u) {
             // Integrate silhouette coverage instead of a binary max.
             contour=smoothstep(.035,.63,ink);
             local*=1-edge;
         }
-        if(enabled&32) c*=saturate(1-.072*occlusion*(1+earRows[0].y));
+        if(enabled&32) c*=saturate(1-.088*occlusion*(1+earRows[0].y));
         if(enabled&64) c=lerp(c,c*float3(.42,.46,.56),contour*.65);
         if(enabled&128) c+=clamp(local*.12,-.055,.055)*(1+earRows[0].z);
-        if(enabled&512) c+=bounced*.055;
+        if(enabled&512) c+=bounced*.095;
     }
+    bool hdrWorld=(enabled&65536u)!=0;
     [branch] if (g_sun_color.w==0 || localGlow(xy)) {
-        if (enabled&16) c+=glow(p.uv)*.24*(1-saturate(c))*(1+earRows[0].x);
+        if (enabled&16) c+=glow(p.uv)*(hdrWorld?.28:.34)*(hdrWorld?1:(1-saturate(c)))*(1+earRows[0].x);
         if (enabled&1024) {
             float3 streak=0;
-            [unroll] for(int j=1;j<=5;++j) {
-                float2 d=float2(g_sun_dir.x*j*j*1.6,0);
-                streak+=(glow(p.uv+d)+glow(p.uv-d))*(6-j);
+            [unroll] for(int j=1;j<=3;++j) {
+                float2 d=float2(g_sun_dir.x*j*j*3.8,0);
+                streak+=(glow(p.uv+d)+glow(p.uv-d))*(4-j);
             }
-            c+=streak*float3(.004,.005,.006);
+            c+=streak*float3(.009,.011,.013);
         }
         if (enabled&16384) {
             // Two diagonal pairs of diffraction rays from the blurred highlights.
             // Suppress the core so large uniformly bright areas stay unchanged.
             float3 rays=0;
-            [unroll] for (int i=1;i<=3;++i) {
-                float2 offset=g_sun_dir.xy*(i*i*1.25)*g_sun_color.z;
+            [unroll] for (int i=1;i<=2;++i) {
+                float2 offset=g_sun_dir.xy*(i*i*2.2)*g_sun_color.z;
                 float2 crossOffset=offset*float2(-1,1);
-                rays+=(4-i)*(glow(p.uv+offset)+glow(p.uv-offset)
+                rays+=(3-i)*(glow(p.uv+offset)+glow(p.uv-offset)
                              +glow(p.uv+crossOffset)+glow(p.uv-crossOffset));
             }
-            c+=max(0,rays/24-glow(p.uv))*float3(.20,.17,.14)*(1-saturate(c));
+            c+=max(0,rays/12-glow(p.uv))*float3(.20,.17,.14)*(hdrWorld?1:(1-saturate(c)));
         }
     }
     if (enabled&2048) {
         // Radial scattering from visible highlights toward a projected light.
-        float2 delta=(g_camera_pos.xy-p.uv)*.045;
+        float2 delta=(g_camera_pos.xy-p.uv)*.09;
         float3 shafts=0;
         // Break up repeated silhouettes at regularly spaced ray taps.
         // Stable screen-space stratification survives camera stops.
         float jitter=frac(52.982*frac(dot(floor(p.uv/g_sun_dir.xy),float2(.06711,.005837))))-.5;
-        [unroll] for(int k=1;k<=12;++k) shafts+=glow(p.uv+delta*(k+jitter))*(13-k);
-        c+=shafts*.0026*(1-saturate(c))*(1+earRows[0].w);
+        [unroll] for(int k=1;k<=6;++k) shafts+=glow(p.uv+delta*(k+jitter))*(7-k);
+        c+=shafts*.0096*(hdrWorld?1:(1-saturate(c)))*(1+earRows[0].w);
+    }
+    if (hdrWorld) {
+        // Single ACES filmic tonemap + sRGB encode for true linear HDR scene.
+        c=ACESFilm(max(0,c*0.92));
+        c=pow(saturate(c),1.0/2.2);
     }
     if (enabled&256) {
         float l=dot(c,float3(.2126,.7152,.0722));
-        c=lerp(l.xxx,c,1.13);
-        c=lerp(c,c*c*(3-2*c),.22);
-        c+=float3(.035,.012,-.016)*smoothstep(.45,1,l)
-          +float3(-.008,.005,.025)*(1-smoothstep(.05,.52,l));
+        c=lerp(l.xxx,c,1.14);
+        c=lerp(c,c*c*(3-2*c),.20);
+        c+=float3(.018,.007,-.010)*smoothstep(.52,1,l)
+          +float3(-.010,-.003,.015)*(1-smoothstep(.03,.40,l));
     }
     return float4(saturate(c),center.a);
 }

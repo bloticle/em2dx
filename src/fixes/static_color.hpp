@@ -9,6 +9,12 @@ namespace em2dx::scene {
 constexpr uint64_t staticColorVS=0x4cbdbc8d786cdeb7ull;
 constexpr uint64_t staticColorPS=0x672e091a4352ff2cull;
 constexpr uint64_t tintedColorPS=0x245dc1019264b249ull;
+constexpr uint64_t singleUvMaskPS=0x8e1b24995772d1ccull;
+constexpr uint64_t metalSheenPS=0x9e4b335efba269d1ull;
+constexpr uint64_t emissiveMaskPS=0xce42b910cf051341ull;
+constexpr bool requiresLiveConstants(uint64_t pixel) {
+    return pixel==singleUvMaskPS || pixel==metalSheenPS || pixel==emissiveMaskPS;
+}
 constexpr bool layeredColor(uint64_t pixel) {
     return pixel==0xbc7a37848438cac5ull || pixel==0x07fd4f70b1c8a11eull ||
            pixel==0x427a84e3bc2b72edull;
@@ -17,6 +23,9 @@ constexpr bool layeredColor(uint64_t pixel) {
 // Match exact PS/VS pairs, never just the shared effect filename.
 constexpr uint64_t staticVertexFor(uint64_t pixel) {
     switch(pixel) {
+    case singleUvMaskPS: return 0xa0ed800a831896a7ull;
+    case metalSheenPS:
+    case emissiveMaskPS: return 0xf171ff75f959a010ull;
     case tintedColorPS: return staticColorVS;
     case 0xbc7a37848438cac5ull: return 0xbc015253510cd2d8ull;
     case 0x07fd4f70b1c8a11eull: return 0x2417e597f66645dcull;
@@ -80,6 +89,7 @@ struct StaticColorRoute {
     uint32_t previous{},ready{},target{};
     unsigned owned{};
     bool control{};
+    uint64_t lastOwnedProgram{};
 
     void beginTarget(uint32_t id,const D3DSURFACE_DESC& d,bool world) {
         target=world && !control && previous==id && d.Format==D3DFMT_X8R8G8B8 &&
@@ -91,15 +101,32 @@ struct StaticColorRoute {
         const auto maps=dc.material_hash;
         const bool three=(maps&65535) && ((maps>>16)&65535) && ((maps>>32)&65535);
         const auto& s=dc.surface;
-        if (layeredColor(pixel))
+        if (pixel==metalSheenPS)
+            return s.shader_flags==0x104 && s.harmonics[7][2]==2.f && three && s.emission_texture;
+        if (pixel==emissiveMaskPS)
+            return s.shader_flags==(0x104|render_ipc::kEmission) && three && s.emission_texture;
+        if (layeredColor(pixel) || pixel==singleUvMaskPS)
             return s.shader_flags==0x11c && three && (maps>>48) && s.emission_texture &&
-                   s.harmonics[7][0]==1.f && s.harmonics[7][1]==1.f;
+                   s.harmonics[7][0]==1.f && s.harmonics[7][1]==(pixel==singleUvMaskPS?0.f:1.f);
         return s.shader_flags==0x104 && (pixel!=tintedColorPS || (three && s.harmonics[7][2]==12.f));
     }
     bool eligible(const render_ipc::SceneDrawCmd& dc,uint64_t pixel) const {
         const auto& v=dc.camera.viewport;
         return target && dc.target==target && material(dc,pixel) &&
                dc.material_kind==render_ipc::MaterialKind::Opaque &&
+               dc.mesh_hash && dc.index_count && (dc.material_hash&65535) && dc.camera.flags &&
+               v[0]==0 && v[1]==0 && v[2]==1 && v[3]==1 &&
+               dc.color_mask==15 && !dc.blend && !(dc.surface.alpha_flags&512) &&
+               dc.depth==(1|(D3DCMP_LESSEQUAL<<2));
+    }
+    // Any opaque world/character draw whose depth was already written by the
+    // Z-prepass (ZWRITEENABLE==0, LESSEQUAL) and whose full-screen color is
+    // overwritten by the D3D12 overlay can safely skip the duplicate D3D9 draw.
+    bool eligibleOpaque(const render_ipc::SceneDrawCmd& dc) const {
+        const auto& v=dc.camera.viewport;
+        return target && dc.target==target &&
+               (dc.material_kind==render_ipc::MaterialKind::Opaque ||
+                dc.material_kind==render_ipc::MaterialKind::ActorCaster) &&
                dc.mesh_hash && dc.index_count && (dc.material_hash&65535) && dc.camera.flags &&
                v[0]==0 && v[1]==0 && v[2]==1 && v[3]==1 &&
                dc.color_mask==15 && !dc.blend && !(dc.surface.alpha_flags&512) &&

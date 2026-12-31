@@ -3,6 +3,7 @@
 #include <dbghelp.h>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace em2dx {
@@ -11,12 +12,21 @@ namespace {
 
 SRWLOCK g_log_lock=SRWLOCK_INIT;
 FILE* logFile=nullptr;
+char logBuf[65536];
+ULONGLONG nextLogFlush=0;
+bool logExitRegistered=false;
 thread_local unsigned reportDepth=0;
 void flushLocked() {
     if (logFile && (fflush(logFile) || ferror(logFile))) {
         fclose(logFile);
         logFile=nullptr;
     }
+    nextLogFlush=GetTickCount64()+2000;
+}
+void flushAtExit() {
+    AcquireSRWLockExclusive(&g_log_lock);
+    flushLocked();
+    ReleaseSRWLockExclusive(&g_log_lock);
 }
 LPTOP_LEVEL_EXCEPTION_FILTER g_prev_filter = nullptr;
 
@@ -52,6 +62,7 @@ LONG WINAPI unhandled_filter(EXCEPTION_POINTERS* ep) {
 FrameReport::FrameReport() { ++reportDepth; }
 FrameReport::~FrameReport() {
     if (--reportDepth) return;
+    if (GetTickCount64()<nextLogFlush) return;
     AcquireSRWLockExclusive(&g_log_lock);
     flushLocked();
     ReleaseSRWLockExclusive(&g_log_lock);
@@ -60,7 +71,20 @@ FrameReport::~FrameReport() {
 void log_line(const char* fmt, ...) {
     AcquireSRWLockExclusive(&g_log_lock);
     auto& f=logFile;
-    if (!f) f=fopen("em2dx.log","a");
+    if (!f) {
+        WIN32_FILE_ATTRIBUTE_DATA attr{};
+        const bool tooBig=GetFileAttributesExA("em2dx.log",GetFileExInfoStandard,&attr) &&
+            (attr.nFileSizeHigh || attr.nFileSizeLow>(2u<<20));
+        f=fopen("em2dx.log",tooBig?"w":"a");
+        if (f) {
+            setvbuf(f,logBuf,_IOFBF,sizeof(logBuf));
+            if (!logExitRegistered) {
+                logExitRegistered=true;
+                std::atexit(flushAtExit);
+            }
+            nextLogFlush=GetTickCount64()+2000;
+        }
+    }
     if (f) {
         SYSTEMTIME st{};
         GetLocalTime(&st);
@@ -70,7 +94,7 @@ void log_line(const char* fmt, ...) {
         vfprintf(f, fmt, ap);
         va_end(ap);
         fputc('\n', f);
-        if (!reportDepth || ferror(f)) flushLocked();
+        if (ferror(f) || (!reportDepth && GetTickCount64()>=nextLogFlush)) flushLocked();
     }
     ReleaseSRWLockExclusive(&g_log_lock);
 }

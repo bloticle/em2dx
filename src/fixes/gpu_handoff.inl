@@ -24,6 +24,7 @@ struct GpuHandoff {
     render_ipc::ShmTransport* producer{};
     UINT pending{};
     bool delivered{};
+    bool lateReply{};
     Ptr<ID3D12Resource> targets[2];
     Ptr<ID3D12Resource> acquired[2];
     void releasePlanes() {
@@ -50,9 +51,9 @@ struct GpuHandoff {
         auto& g=*static_cast<GpuHandoff*>(context);
         const auto request=g.pending;
         auto& channel=*g.producer;
-        bool ok=channel.await_response(request,80);
-        if(!ok && channel.live()) ok=channel.await_response(request,120);
-        ok=ok && UINT(channel.channel()->gpu_reply)==request &&
+        const auto reply=channel.await_frame(request,g.submitted==1);
+        g.lateReply=reply==render_ipc::ShmTransport::Reply::Late;
+        bool ok=reply==render_ipc::ShmTransport::Reply::Ready && UINT(channel.channel()->gpu_reply)==request &&
             SUCCEEDED(g.queue->Wait(g.produced.Get(),request));
         if(ok) {
             ID3D12CommandList* commands[]={g.list.Get()};
@@ -67,7 +68,10 @@ struct GpuHandoff {
         WaitForThreadpoolWorkCallbacks(work,FALSE);
         pending=0;
         targets[0].Reset(); targets[1].Reset();
-        if(!delivered) disabled=true;
+        // No copy was submitted on timeout. Its local fence was released
+        // above, so the next request can reuse the planes. Never reuse a
+        // failed device or a queue that failed to execute the copy.
+        if(!delivered && !lateReply) disabled=true;
         return delivered;
     }
     ~GpuHandoff(){ releasePlanes();if(work){join();CloseThreadpoolWork(work);} if(sharedFence) CloseHandle(sharedFence); if(shared) CloseHandle(shared); if(event) CloseHandle(event); }

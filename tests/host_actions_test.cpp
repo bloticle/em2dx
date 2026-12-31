@@ -7,9 +7,9 @@
 int main(int argc,char** argv) {
     using namespace em2dx;
     coop::mapping::HostActions bindings;
-    auto poll=[&](std::initializer_list<int> keys,bool driving=false) {
+    auto poll=[&](std::initializer_list<int> keys,bool driving=false,bool tuning=false) {
         net::Pad p{};
-        bindings.merge(p,[&](int k) {return std::find(keys.begin(),keys.end(),k)!=keys.end();},driving);
+        bindings.merge(p,[&](int k) {return std::find(keys.begin(),keys.end(),k)!=keys.end();},driving,tuning);
         return p;
     };
     bindings.load(R"(<context name="Menu"><action name="Jump"><win32 event="test"><mapping player="PlayerOne" device="ID_Keyboard_SPACE" /></win32></action></context>
@@ -22,6 +22,16 @@ int main(int argc,char** argv) {
     CHECK(!poll({VK_SPACE,'J','P'}).buttons);
     CHECK(poll({'K'}).buttons==XINPUT_GAMEPAD_A);
     CHECK(poll({VK_UP}).ly==-32767);
+    auto up=poll({VK_UP},false,true);
+    CHECK(!up.ly && up.ry==32767 && !up.rx);
+    auto diagonal=poll({VK_LEFT,VK_DOWN},false,true);
+    CHECK(diagonal.rx==-23170 && diagonal.ry==-23170);
+    CHECK(!poll({VK_LEFT,VK_RIGHT},false,true).rx);
+    CHECK(!poll({VK_RIGHT},true,true).rx && !poll({VK_UP}).ry);
+    net::Pad device{0,0,0,1234,0,456,789};
+    auto combined=net::localControls(&device,up);
+    CHECK(combined.lx==1234 && !combined.rx && combined.ry==32767);
+    CHECK(net::localControls(&device,{}).rx==456);
     bindings.load(R"(<context name="MainGame">
       <action name="ChangeTargetLeft"><win32 event="IE_Pressed"><mapping device="ID_Keyboard_LBRACKET" player="PlayerOne" /></win32></action>
       <action name="ChangeTargetRight"><win32 event="IE_Pressed"><mapping device="ID_Keyboard_RBRACKET" player="PlayerOne" /></win32></action>
@@ -57,6 +67,8 @@ int main(int argc,char** argv) {
         auto both=poll({'W','D',VK_SPACE});
         CHECK(both.lx==23170 && both.ly==23170 && (both.buttons&XINPUT_GAMEPAD_A));
         CHECK(!poll({'W','S'}).ly && poll({VK_LEFT}).lx==-32767);
+        auto tune=poll({'W',VK_RIGHT,VK_SPACE},false,true);
+        CHECK(!tune.lx && tune.ly==32767 && tune.rx==32767 && !tune.ry && (tune.buttons&XINPUT_GAMEPAD_A));
         CHECK(poll({VK_LBUTTON}).right==255 && poll({VK_RBUTTON}).left==255);
         CHECK(!poll({'W'}).right && !poll({'S'}).left);
         CHECK(poll({'Q'}).buttons==XINPUT_GAMEPAD_X && poll({'E'}).buttons==XINPUT_GAMEPAD_B);

@@ -1,7 +1,9 @@
 #pragma once
 
 #include "coop_players.hpp"
+#include "dx9_bridge.hpp"
 #include "../core/hook.hpp"
+#include <algorithm>
 
 namespace em2dx::coop {
 
@@ -33,12 +35,27 @@ class Mouse {
                     action = reinterpret_cast<const char* const*>(self+static_cast<unsigned>(route));
                 }
             }
+            // Unlocked-cursor edge push (MouseCursorPush / MouseCursorPush2) rotates
+            // the camera per frame at 30 Hz in retail. Scale by dt*30 above 30 FPS so
+            // camera speed stays identical at 60/90/120/144/240+ FPS.
+            if (is_push(name)) {
+                const float scale = push_scale(dx9_frame_stats().last_dt_ms);
+                x *= scale;
+                y *= scale;
+            }
         }
         return original(self, context, action, x, y);
     }
 
 public:
     enum class Route { Pass, Ignore, Cursor=0xA0, Push=0xA4 };
+    static bool is_push(const char* name) {
+        return name && (!std::strcmp(name,"MouseCursorPush") || !std::strcmp(name,"MouseCursorPush2"));
+    }
+    static float push_scale(float dt_ms) {
+        if (!(dt_ms > 0.0f) || dt_ms >= (1000.0f / 30.0f)) return 1.0f;
+        return std::clamp(dt_ms * 0.03f, 0.04f, 1.0f);
+    }
     static Route for_oswald(const char* name) {
         if (!std::strcmp(name,"MouseCursor") || !std::strcmp(name,"MouseCursorPush"))
             return Route::Ignore;

@@ -260,17 +260,37 @@ void __fastcall observe_motion(unsigned* self,void*,float* input,float* output) 
         unsigned support;
         memcpy(&support,input+0x40/4,sizeof(support));
         h->knock.apply(h->entry,k.loss,support,k.initial,input+0x60/4,input+0x90/4,output);
-        if (!support && k.gravityTime>0)
+        if (support<2 && k.gravityTime>0)
             h->rise.apply(h->entry,k.loss,watch.gravity[0],watch.gravity[1],k.initial[1],input[0x94/4],output[1]);
         else h->rise={};
     } else {h->knock={};h->rise={};}
     bool corrected=false;
-    if ((watch.next==1 || watch.next==2) && before==self[4] && watch.rawY==output[1] && !k.calls) {
+    if ((watch.next==1 || watch.next==2) && before==self[4] && std::abs(watch.rawY-output[1])<.01f && !k.calls) {
         unsigned support;
         memcpy(&support,input+0x40/4,sizeof(support));
         corrected=h->flight.flight(watch.phase,watch.next,support,h->entry,watch.gravity[0],
             watch.gravity[1],input[0xa4/4],input[0x94/4],output[1]);
     } else h->flight={};
+    // High-FPS stair & small-curb climb assist: at dt < 1/30s, Havok's capsule
+    // advances a shorter horizontal distance per step against stair risers and
+    // small curbs. Give a bounded dt-scaled upward step assist when actively
+    // pushing into a climbable step/curb while grounded.
+    if (before==0 && self[4]==0 && h->entry>=.001f && h->entry<(1.f/30.f - .001f)) {
+        unsigned support;
+        memcpy(&support,input+0x40/4,sizeof(support));
+        const float stick2=input[0]*input[0]+input[1]*input[1];
+        if (support>=1 && stick2>.12f) {
+            const float ny=input[0x54/4];
+            const float inHoriz=input[0xa0/4]*input[0xa0/4]+input[0xa8/4]*input[0xa8/4];
+            const float outHoriz=output[0]*output[0]+output[2]*output[2];
+            const float ratio=1.f-30.f*h->entry; // 0 at 30fps, 0.75 at 120fps, 0.875 at 240fps
+            if (ny>.35f && ny<.97f && output[1]>.02f) {
+                output[1]+=std::min(1.8f,ratio*(1.f-ny)*4.5f);
+            } else if (support==2 && ny>=.70f && outHoriz>1.5f && inHoriz<outHoriz*.30f && output[1]>=-.15f && output[1]<.8f) {
+                output[1]+=0.95f*ratio;
+            }
+        }
+    }
     if (!tracing || !tracingMotion.load(std::memory_order_relaxed)) return;
     AcquireSRWLockExclusive(&motionLock);
     if (tracingMotion && motionCount<32768) {

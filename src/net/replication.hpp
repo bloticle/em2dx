@@ -36,6 +36,7 @@ inline Pad localControls(const Pad* device,Pad keys) {
     if (keys.left) out.left=keys.left;
     if (keys.right) out.right=keys.right;
     if (keys.lx || keys.ly) {out.lx=keys.lx;out.ly=keys.ly;}
+    if (keys.rx || keys.ry) {out.rx=keys.rx;out.ry=keys.ry;}
     return out;
 }
 // Fixed-width little-endian wire records on Win32. No pointers, variable
@@ -1115,7 +1116,7 @@ struct Prediction {
                 arcLimit=(std::min)(1.8f,.9f+.06f*slower);
             }
             m={p.y,a.y,hostY,r.tick,r.jump,r.received,r.ack,true,descending,false};
-            if (i && recent && r.ack && r.tick-r.ack<hz/4 &&
+            if (i && recent && r.ack && r.tick-r.ack<(std::min)(hz/2,63u) &&
                 horizontal2<.25f && std::abs(behind)<arcLimit && !recover && !touchDown &&
                 history[r.ack%64].tick==r.ack && std::abs(hostY-history[r.ack%64].pos.y)<arcLimit) {
                 float y=a.y;

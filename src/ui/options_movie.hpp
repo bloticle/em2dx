@@ -274,11 +274,12 @@ inline bool extendOptions(uint8_t* data,unsigned size) {
     auto hints=out.size();
     push({self,"h",reg(3)});byte(0x47);byte(0x4e);auto exists=branch();
     push({num(64),num(350),reg(3),num(84)});byte(0x0c);push({num(179)});byte(0x47);
-    push({num(650),num(630),reg(3)});byte(0x47);
+    push({num(650),num(550),reg(3)});byte(0x47);
     push({"h",reg(3)});byte(0x47);push({num(6),self,"createTextField"});invoke();
     finish(exists);
     push({self,"h",reg(3)});byte(0x47);byte(0x4e);store(4);
     push({"html",value(true)});byte(0x4f);
+    push({reg(4),"selectable",value(false)});byte(0x4f);
     push({reg(4),"embedFonts",value(true)});byte(0x4f);
     
     push({reg(4),"_x"});dataField("hx");byte(0x4f);

@@ -699,7 +699,8 @@ int main(int argc, char** argv) {
     if (replayFrames>1 && !replay) return 8;
     if (fieldTrial && (!replay || replayFrames<110 || (replayFrames-30)%80)) return 8;
     if (replay && (!capture_live_path || live_window)) return 8;
-    if (!shm.create_or_open(replay?L"Local\\EM2DX_ReplayScene":em2dx::render_ipc::kShmName)) {
+    using em2dx::render_ipc::sessionName;
+    if (!shm.create_or_open(replay?L"Local\\EM2DX_ReplayScene":sessionName(em2dx::render_ipc::kShmName,gamePid).c_str())) {
         fprintf(stderr, "em2dx_render64: ShmTransport open failed.\n");
         return 2;
     }
@@ -710,12 +711,12 @@ int main(int argc, char** argv) {
 
     if (live_window || capture_live_path) {
         em2dx::render_ipc::AssetArenaHandle arena;
-        if (!arena.open_or_create(replay?L"Local\\EM2DX_ReplayMesh":em2dx::render_ipc::kAssetArenaName)) {
+        if (!arena.open_or_create(replay?L"Local\\EM2DX_ReplayMesh":sessionName(em2dx::render_ipc::kAssetArenaName,gamePid).c_str(),!replay && gamePid)) {
             fprintf(stderr, "em2dx_render64: AssetArenaHandle open failed.\n");
             return 6;
         }
         em2dx::render_ipc::TexArenaHandle tex_arena;
-        if (!tex_arena.open_or_create(replay?L"Local\\EM2DX_ReplayTex":em2dx::render_ipc::kTexArenaName)) {
+        if (!tex_arena.open_or_create(replay?L"Local\\EM2DX_ReplayTex":sessionName(em2dx::render_ipc::kTexArenaName,gamePid).c_str(),!replay && gamePid)) {
             fprintf(stderr, "em2dx_render64: TexArenaHandle open failed (continuing with default white).\n");
         }
         em2dx::render64::LiveRenderer renderer;

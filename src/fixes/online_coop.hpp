@@ -1541,7 +1541,8 @@ class Controller {
 #endif
                 return (GetAsyncKeyState(vk)&0x8000)!=0;
             };
-            mapping::hostActions.merge(desktop,keyDown,peer.host?driving:localOswald);
+            mapping::hostActions.merge(desktop,keyDown,peer.host?driving:localOswald,
+                                       !peer.host && Ports::tuningPoll.exchange(false));
         }
         localPad=alive?localControls(connected?&pad:nullptr,desktop):Pad{};
         Ports::apply(peer.consume(fresh,driving),true,driving,peer.host?Pad{}:desktop);
@@ -1558,12 +1559,12 @@ class Controller {
 #endif
         if (riding) history.forget(riding);
         bool align=false;
+        const unsigned skip=blocked|riding;
         if (peer.correction && peer.hosted && !peer.host) {
             // Confirm teleports outside the prediction radius across fresh
             // samples. A single outlier should neither move us nor disconnect.
-            const bool distant=!blocked && !riding && (
-                distance2(positions.player[0],peer.authoritative.player[0])>1600 ||
-                distance2(positions.player[1],peer.authoritative.player[1])>1600);
+            const bool distant=(!(skip&1) && distance2(positions.player[0],peer.authoritative.player[0])>1600) ||
+                (!(skip&2) && distance2(positions.player[1],peer.authoritative.player[1])>1600);
             if (catchUp || distant) {
                 if (!fresh || blocked || riding || !app || app[0x209e4] || story ||
                     !puddle::gameplay() || !peer.together()) alignment={};
@@ -1571,11 +1572,16 @@ class Controller {
                 if (!align) peer.correction=false;
             } else alignment={};
         }
-        if (!reconcile(peer,history,positions,blocked|riding,align)) {
+        if (!reconcile(peer,history,positions,skip,align)) {
             log_line("ONLINE: rejected position correction level=%llx separation2=%.2f,%.2f",
                 peer.level,distance2(positions.player[0],peer.authoritative.player[0]),
                 distance2(positions.player[1],peer.authoritative.player[1]));
-            mismatch=true;return false;
+            if (peer.hosted && !peer.host && peer.together()) {
+                // Recover via confirmed alignment instead of kicking the guest back to their own save.
+                catchUp=true;alignment={};history={};
+            } else {
+                mismatch=true;return false;
+            }
         }
         if (align) {
             catchUp=false;history={};alignment={};

@@ -89,8 +89,8 @@ bool KnockRise::flight(unsigned phase,unsigned next,unsigned support,float dt,fl
     // A supported launch waits in phase 1 until the first airborne
     // sample. Snap that sample forward to the original controller grid.
     // Never alter the impulse or advance the game's own release timer.
-    const double held=std::abs(returned-initial)<.0005f &&
-        std::abs(initial-output)<.0005f && std::abs(expectedY-y)<.025f ? supportedTime : 0;
+    const double held=std::abs(returned-initial)<.05f &&
+        std::abs(initial-output)<.05f && std::abs(expectedY-y)<.08f ? supportedTime : 0;
     *this={};
     if (phase!=1 || !(dt>=.001f && dt<=.05f && std::isfinite(y) &&
                       std::isfinite(output))) return false;
@@ -120,9 +120,9 @@ bool KnockRise::apply(float dt,float loss,float rising,float falling,float initi
     const auto step=knock_step_30hz(loss,dt);
     float native=initial*step.retained;
     native+=(native>0?rising:falling)*step.gravityTime;
-    if (!(std::abs(output-native)<.0001f)) return false; // collision or another filter
+    if (!(std::abs(output-native)<.005f)) return false; // collision or another filter
     const bool carry=prev.up==rising && prev.down==falling && prev.drag==loss &&
-        std::abs(prev.returned-initial)<.0005f && std::abs(prev.expectedY-y)<.025f &&
+        std::abs(prev.returned-initial)<.05f && std::abs(prev.expectedY-y)<.08f &&
         prev.left>0;
     if (!carry && dt>=1.f/30.f) return false;
     up=rising;down=falling;drag=loss;

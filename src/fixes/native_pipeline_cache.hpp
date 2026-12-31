@@ -143,11 +143,13 @@ class Store {
         return h.value;
     }
     unsigned count{};
+    bool writable{};
 public:
     template<class F> void visit(F f) const {
         for (auto* r:entries) if (r) f(r->id,r+1,r->bytes);
     }
-    void open(void* data,size_t size) {
+    void open(void* data,size_t size,bool writer=true) {
+        writable=writer;
         memset(entries,0,sizeof(entries));
         next=static_cast<unsigned char*>(data);
         left=next?size:0;
@@ -167,7 +169,7 @@ public:
         return r?D3D12_CACHED_PIPELINE_STATE{r+1,r->bytes}:D3D12_CACHED_PIPELINE_STATE{};
     }
     bool put(uint64_t id,const void* data,size_t size) {
-        if (!id || !data || !size || size>maxBlob || left<stride(size) || count>=buckets/2) return false;
+        if (!writable || !id || !data || !size || size>maxBlob || left<stride(size) || count>=buckets/2) return false;
         auto* r=reinterpret_cast<Record*>(next);
         InterlockedExchange(&r->ready,0);
         r->id=id;
@@ -185,6 +187,29 @@ public:
     }
 };
 
+// Keep the writer handle until unmap. Concurrent readers index only the
+// committed, checksummed prefix and cannot append. Older builds opened
+// their files exclusively. Keep the new cache independent.
+inline HANDLE openCache(const wchar_t* directory,unsigned& slot,bool& writer) {
+    const wchar_t* files[]={L"\\warm-v2.bin",L"\\warm-v2-alt.bin",L"\\warm-v2-shared.bin"};
+    writer=false;
+    for(slot=0;slot<_countof(files);++slot) {
+        wchar_t path[MAX_PATH]{};
+        if(wcscpy_s(path,directory) || wcscat_s(path,files[slot])) break;
+        auto file=CreateFileW(path,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ,nullptr,
+                              OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(file!=INVALID_HANDLE_VALUE) { writer=true; return file; }
+        file=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,
+                         OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(file!=INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER size{};
+            if(GetFileSizeEx(file,&size) && size.QuadPart>0) return file;
+            CloseHandle(file);
+        }
+    }
+    return INVALID_HANDLE_VALUE;
+}
+
 class Pipelines {
     using Create=HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*,const Desc*,REFIID,void**);
     inline static Create original{};
@@ -198,14 +223,104 @@ class Pipelines {
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
         Microsoft::WRL::ComPtr<ID3D12PipelineState> state;
     };
-    Ready ready[256]{};
+    Ready ready[1024]{};
     unsigned used{};
     ULONGLONG warmRemaining{};
     void* view{};
+    HANDLE cacheFile=INVALID_HANDLE_VALUE;
     static constexpr size_t limit=16u<<20;
     using Root=HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*,UINT,const void*,SIZE_T,REFIID,void**);
     inline static Root rootOriginal{};
     static constexpr GUID signature{0xb7406c40,0x25bb,0x48ef,{0x84,0x56,0x1a,0x4b,0x69,0x63,0xd2,0x83}};
+    void warm(ID3D12RootSignature* root,uint64_t rootHash) {
+        if (warmRemaining && !playing.load()) {
+            // One startup budget across all root signatures. Do not
+            // restart the entire warm-up allowance for every root.
+            const auto until=GetTickCount64()+warmRemaining;
+            cache.visit([&](uint64_t hash,const void* ptr,size_t n) {
+                if (used>=_countof(ready) || GetTickCount64()>=until || playing.load()) return;
+                if (n<sizeof(Recipe) || static_cast<const Recipe*>(ptr)->root!=rootHash) return;
+                for (unsigned i=0;i<used;++i)
+                    if (ready[i].hash==hash && ready[i].root.Get()==root) return;
+                Desc d;
+                D3D12_INPUT_ELEMENT_DESC layout[32];
+                if (!Recipe::decode(ptr,n,d,layout) || (key(d)^rootHash)!=hash) return;
+                d.pRootSignature=root;
+                Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+                if (SUCCEEDED(original(device,&d,IID_PPV_ARGS(&pipeline))) && pipeline) {
+                    auto& item=ready[used++];
+                    item.hash=hash;
+                    item.root=root;
+                    item.state.Swap(pipeline);
+                    ++hits;
+                }
+                else ++rejected;
+            });
+            const auto now=GetTickCount64();
+            warmRemaining=now<until?until-now:0;
+        }
+    }
+    // Seed a fresh cache with relocatable recipes only. Earlier builds
+    // also stored opaque driver blobs, which cannot be replayed here.
+    void importRecipes(const wchar_t* directory,const wchar_t* suffix) {
+        wchar_t path[MAX_PATH]{};
+        if (wcscpy_s(path,directory) || wcscat_s(path,suffix)) return;
+        auto file=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,
+                              OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if (file==INVALID_HANDLE_VALUE) return;
+        auto map=CreateFileMappingW(file,nullptr,PAGE_READONLY,0,0,nullptr);
+        CloseHandle(file);
+        if (!map) return;
+        auto src=MapViewOfFile(map,FILE_MAP_READ,0,0,limit);
+        CloseHandle(map);
+        if (!src) return;
+        Store legacy;
+        legacy.open(src,limit,false);
+        legacy.visit([&](uint64_t id,const void* ptr,size_t n) {
+            if (n<sizeof(Recipe) || cache.get(id).CachedBlobSizeInBytes) return;
+            auto root=static_cast<const Recipe*>(ptr)->root;
+            auto blob=legacy.get(root);
+            if (!blob.CachedBlobSizeInBytes || blob.CachedBlobSizeInBytes>65536) return;
+            Desc d{};
+            D3D12_INPUT_ELEMENT_DESC layout[32]{};
+            if (!Recipe::decode(ptr,n,d,layout) || (key(d)^root)!=id) return;
+            if (!cache.get(root).CachedBlobSizeInBytes &&
+                !cache.put(root,blob.pCachedBlob,blob.CachedBlobSizeInBytes)) return;
+            cache.put(id,ptr,n);
+        });
+        UnmapViewOfFile(src);
+    }
+    void preload() {
+        // Only consider a serialized root referenced by a learned pipeline.
+        // D3D12 interns identical root signatures. create() still checks
+        // pointer identity and the complete recipe before serving a PSO.
+        uint64_t seen[256]{};
+        unsigned count=0;
+        cache.visit([&](uint64_t,const void* ptr,size_t n) {
+            if (!warmRemaining || n<sizeof(Recipe) || count>=_countof(seen)) return;
+            const auto id=static_cast<const Recipe*>(ptr)->root;
+            for (unsigned i=0;i<count;++i) if (seen[i]==id) return;
+            const auto blob=cache.get(id);
+            if (!blob.CachedBlobSizeInBytes || blob.CachedBlobSizeInBytes>65536) return;
+            UINT node=0;
+            Hash bytes;
+            bytes.add(blob.pCachedBlob,blob.CachedBlobSizeInBytes);
+            // Translation layers can pass either the default mask or an
+            // explicit node. Never build with a different mask.
+            for (;;) {
+                Hash h=bytes;
+                h.add(&node,sizeof(node));
+                if (h.value==id) break;
+                if (node==1) return;
+                node=1;
+            }
+            seen[count++]=id;
+            Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+            if (SUCCEEDED(rootOriginal(device,node,blob.pCachedBlob,blob.CachedBlobSizeInBytes,
+                                      IID_PPV_ARGS(&root))) && root)
+                warm(root.Get(),id);
+        });
+    }
     static HRESULT STDMETHODCALLTYPE makeRoot(ID3D12Device* dev,UINT node,const void* data,SIZE_T size,REFIID id,void** out) {
         auto hr=rootOriginal(dev,node,data,size,id,out);
         if (FAILED(hr) || id!=__uuidof(ID3D12RootSignature) || !out || !*out || !data || !size) return hr;
@@ -216,29 +331,12 @@ class Pipelines {
         if (FAILED(root->SetPrivateData(signature,sizeof(h.value),&h.value))) return hr;
         AcquireSRWLockExclusive(&lock);
         auto* p=owner;
-        if (p && p->device==dev && p->warmRemaining && !p->playing.load()) {
-            // One startup budget across all root signatures. Do not
-            // restart the entire warm-up allowance for every root.
-            const auto until=GetTickCount64()+p->warmRemaining;
-            p->cache.visit([&](uint64_t hash,const void* ptr,size_t n) {
-                if (p->used>=_countof(p->ready) || GetTickCount64()>=until || p->playing.load()) return;
-                if (n<sizeof(Recipe) || static_cast<const Recipe*>(ptr)->root!=h.value) return;
-                Desc d;
-                D3D12_INPUT_ELEMENT_DESC layout[32];
-                if (!Recipe::decode(ptr,n,d,layout) || (key(d)^h.value)!=hash) return;
-                d.pRootSignature=root;
-                Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
-                if (SUCCEEDED(original(dev,&d,IID_PPV_ARGS(&pipeline))) && pipeline) {
-                    auto& item=p->ready[p->used++];
-                    item.hash=hash;
-                    item.root=root;
-                    item.state.Swap(pipeline);
-                    ++p->hits;
-                }
-                else ++p->rejected;
-            });
-            const auto now=GetTickCount64();
-            p->warmRemaining=now<until?until-now:0;
+        if (p && p->device==dev) {
+            // Some root signatures first appear in gameplay. Remember their
+            // serialized inputs so the next launch can prepare them in time.
+            if (node<=1 && size<=65536 && !p->cache.get(h.value).CachedBlobSizeInBytes)
+                p->cache.put(h.value,data,size);
+            p->warm(root,h.value);
         }
         ReleaseSRWLockExclusive(&lock);
         return hr;
@@ -278,10 +376,20 @@ class Pipelines {
             }
         }
         ReleaseSRWLockExclusive(&lock);
+        LARGE_INTEGER start{},end{},frequency{};
+        QueryPerformanceCounter(&start);
         auto hr=run();
+        QueryPerformanceCounter(&end);
         if (FAILED(hr)) return hr;
         AcquireSRWLockExclusive(&lock);
         p=owner;
+        if (p && p->device==dev && p->playing.load() && QueryPerformanceFrequency(&frequency)) {
+            const auto us=unsigned((end.QuadPart-start.QuadPart)*1000000/frequency.QuadPart);
+            if (us>=2000) {
+                ++slowBuilds;
+                if (us>longestUs.load()) longestUs=us;
+            }
+        }
         if (p && p->device==dev && !p->cache.get(hash).CachedBlobSizeInBytes) {
             try {
                 std::vector<unsigned char> input;
@@ -292,6 +400,8 @@ class Pipelines {
         return hr;
     }
 public:
+    inline static std::atomic<unsigned> slowBuilds{},longestUs{};
+    unsigned cacheSlot{};
     std::atomic<unsigned> hits{},rejected{},added{},served{};
     std::atomic<bool> playing{};
     bool install(IDirect3DDevice9On12* interop) {
@@ -302,19 +412,30 @@ public:
         if (!n || n>=MAX_PATH-60) return false;
         wcscat_s(name,L"\\EM2DX");
         CreateDirectoryW(name,nullptr);
-        wcscat_s(name,L"\\warm-v1.bin");
-        HANDLE file=CreateFileW(name,GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+        bool writer{};
+        HANDLE file=openCache(name,cacheSlot,writer);
         if (file==INVALID_HANDLE_VALUE) return false;
-        HANDLE map=CreateFileMappingW(file,nullptr,PAGE_READWRITE,0,DWORD(limit),nullptr);
-        CloseHandle(file);
-        if (!map) return false;
-        view=MapViewOfFile(map,FILE_MAP_WRITE,0,0,limit);
-        CloseHandle(map);
-        if (!view) return false;
-        cache.open(view,limit);
-        warmRemaining=350;
+        HANDLE map=CreateFileMappingW(file,nullptr,writer?PAGE_READWRITE:PAGE_READONLY,0,DWORD(limit),nullptr);
+        if (map) {
+            view=MapViewOfFile(map,writer?FILE_MAP_WRITE:FILE_MAP_READ,0,0,limit);
+            CloseHandle(map);
+        }
+        if (!view) { CloseHandle(file); return false; }
+        cacheFile=file;
+        cache.open(view,limit,writer);
+        if (writer && !*static_cast<const uint64_t*>(view)) {
+            importRecipes(name,L"\\warm-v1-alt.bin");
+            importRecipes(name,L"\\warm-v1.bin");
+        }
+        // A cold driver cache can take several hundred milliseconds for
+        // one PSO. Spend that time before the first playable frame.
+        warmRemaining=8000;
         playing=false;
         auto entry=*reinterpret_cast<void***>(d.Get())+10; // CreateGraphicsPipelineState
+        device=d.Get();
+        original=reinterpret_cast<Create>(*entry);
+        rootOriginal=reinterpret_cast<Root>(entry[6]);
+        preload();
         DWORD old;
         if (VirtualProtect(entry,7*sizeof(void*),PAGE_READWRITE,&old)) {
             AcquireSRWLockExclusive(&lock);
@@ -345,6 +466,8 @@ public:
             slot=nullptr;
         }
         if (view) UnmapViewOfFile(view);
+        if(cacheFile!=INVALID_HANDLE_VALUE) CloseHandle(cacheFile);
+        cacheFile=INVALID_HANDLE_VALUE;
         view=nullptr;
         ReleaseSRWLockExclusive(&lock);
     }

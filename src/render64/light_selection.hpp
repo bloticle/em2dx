@@ -62,7 +62,7 @@ public:
     void resolve(bindings::WorldLighting& scene) {
         // Directional energy.w tracks the synthetic daylight share through
         // stabilize_key. Only admit that light where the sky is visible.
-        scene.sources[0]=key.score>0?key.light:Emitter{{-.55f,.74f,.39f,3},{1.f,.84f,.63f,1}};
+        scene.sources[0]=key.score>0?key.light:Emitter{{-.62f,.56f,.55f,3},{1.f,.84f,.63f,1}};
         scene.ambient=fill.light.energy;
         scene.ambient.w=fill.score;
         // Only pop as many candidates as needed to fill seven local slots.

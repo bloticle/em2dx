@@ -16,7 +16,7 @@ struct ActorAttribute {
 template<class Stream, std::size_t N>
 inline bool pack_actor(float* dst, unsigned count, unsigned stride, const Stream (&streams)[N],
                        ActorAttribute pos, ActorAttribute normal, ActorAttribute uv,
-                       ActorAttribute color, ActorAttribute tangent) {
+                       ActorAttribute color, ActorAttribute tangent, bool validateOnly=false) {
     if (!dst || !count || stride!=14*sizeof(float) ||
         pos.type!=D3DDECLTYPE_FLOAT3 || normal.type!=D3DDECLTYPE_FLOAT3 ||
         uv.type!=D3DDECLTYPE_FLOAT2 || color.type!=D3DDECLTYPE_UBYTE4N ||
@@ -34,6 +34,7 @@ inline bool pack_actor(float* dst, unsigned count, unsigned stride, const Stream
     const auto* c=source(color,4);
     const auto* t=source(tangent,16);
     if (!p || !n || !u || !c || !t) return false;
+    if (validateOnly) return true;
     const unsigned ps=streams[pos.slot].stride, ns=streams[normal.slot].stride;
     const unsigned us=streams[uv.slot].stride, cs=streams[color.slot].stride;
     const unsigned ts=streams[tangent.slot].stride;

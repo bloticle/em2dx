@@ -147,7 +147,8 @@ inline bool reconcile(Replication& peer,Prediction& predicted,Positions& here,un
     if (!entity(0) || !entity(1)) return false;
     for (unsigned i=0;i<2;++i) {
         auto current=here.player[i],p=next.player[i];
-        if (!distance2(current,p)) continue;
+        const float minDelta2=align?0.f:(i?0.0025f:0.0004f);
+        if (distance2(current,p)<=minDelta2) continue;
         auto actor=entity(i);
         if (!actor) return false;
         Vector v{p,0};
@@ -167,6 +168,26 @@ struct Ports {
     using Lookup=bindings::Context*(__thiscall*)(Object,const char* const*);
     inline static InlineHook scanHook;
     inline static std::atomic<bindings::Role> role{bindings::Role::Offline};
+    // The tuning stage polls both stick actions, including neutral samples.
+    // Renew only from its own listener, never from the global MainGame scan.
+    inline static InlineHook tuningHook;
+    inline static std::atomic<bool> tuningPoll{false};
+    using Tune=bool(__thiscall*)(Object,const char* const*,float,float);
+    static bool __fastcall tune(Object self,void*,const char* const* action,float x,float y) {
+        const auto current=role.load();
+        if ((current==bindings::Role::Companion || current==bindings::Role::Guest) &&
+            (*action==players::field<const char*>(self,0x80) ||
+             *action==players::field<const char*>(self,0x84)))
+            tuningPoll=true;
+        return tuningHook.original<Tune>()(self,action,x,y);
+    }
+    static bool installTuning() {
+        const auto& g=players::game();
+        return g.base && g.get<uintptr_t>(0x131d800)==g.at(0xff7f50) &&
+            g.match(0xff7f50,"\x8b\x44\x24\x04\x8b\x00\x83\xec\x08\x53\x56\x8b\xf1\x3b\x86\x80\x00\x00\x00") &&
+            g.match(0xff7f69,"\x3b\x86\x84\x00\x00\x00") &&
+            tuningHook.install(reinterpret_cast<void*>(g.at(0xff7f50)),tune,6);
+    }
     static void __fastcall scan(Object self,void*,const char* const* name,float elapsed) {
         auto original=scanHook.original<Scan>();
         auto current=role.load();
@@ -264,6 +285,7 @@ struct Ports {
         memcpy(&network.Gamepad,&p,sizeof(p));
     }
     static void stop() {
+        tuningPoll=false;
         role=bindings::Role::Offline;
         if (physical && *slot()==poll) *slot()=physical;
         physical=nullptr;

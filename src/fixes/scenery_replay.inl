@@ -8,12 +8,13 @@ struct Record {
     uint64_t frame;
     unsigned meshes,textures,verified;
     uintptr_t bindings[10]{};
-    uint64_t edits{};
+    StreamWrites::Ticket streams{};
 
     bool matches(const Command& cmd,const ReplayProbe& probe) const {
-        return verified && frame+1==g_stats.frame_index && cmd.object_id==input.object_id &&
+        return verified && frame<g_stats.frame_index && g_stats.frame_index-frame<=120 &&
+            cmd.object_id==input.object_id &&
             caller==probe.caller && properties==probe.properties && lights==probe.lights &&
-            edits==skin::ResourceTag::edits.load(std::memory_order_relaxed) &&
+            streams.current(skin::ResourceTag::writes) &&
             !memcmp(bindings,probe.bindings,sizeof(bindings)) &&
             meshes==mesh_generation && textures==texture_generation && output.target==staticColor.target &&
             cmd.map_mask==input.map_mask && cmd.texture_flags==input.texture_flags &&
@@ -51,11 +52,13 @@ Record& recordFor(const Command& cmd) {
     return entry;
 }
 unsigned verifiedCount{},different{},skipped{};
+SceneryGuard guard;
 }
 bool ReplayProbe::begin(const Command& cmd) {
     if (!writing || published || !worldGrounding || !staticColor.target || coop::splitPass ||
         !cmd.object_id || !cmd.camera.flags || g_recorded_draws>=render_ipc::kMaxDrawCommands ||
         coverage.active || pass_trace || checkStatic || staticColor.control ||
+        guard.blocked(cmd.object_id,mesh_generation) ||
         (mask.frame==g_stats.frame_index && mask.draw==g_frame_draws && mask.mesh==cmd.object_id)) {
         before=UINT_MAX;
         return false;
@@ -69,12 +72,12 @@ bool ReplayProbe::begin(const Command& cmd) {
     constexpr bool direct=true;
 #endif
     auto& saved=recordFor(cmd);
-    // Stagger full reference submissions. A mismatch disables direct
-    // submission for the rest of this process, including later trials.
-    if (!direct || different || saved.verified<4 || !saved.matches(cmd,*this) ||
-        (g_stats.frame_index+cmd.object_id/16)%8==0) return false;
+    // Stagger full reference submissions even after an unrelated mismatch.
+    if (!direct || saved.verified<2 || !saved.matches(cmd,*this) ||
+        (g_stats.frame_index+cmd.object_id/16)%64==0) return false;
     auto& dst=writing->draws[g_recorded_draws++];
     saved.project(cmd,dst);
+    residency.touch(unsigned(dst.mesh_hash),g_stats.frame_index);
     saved.frame=g_stats.frame_index;
     ++staticColor.owned;
     ++g_frame_draws;
@@ -86,14 +89,21 @@ bool ReplayProbe::begin(const Command& cmd) {
 void ReplayProbe::finish(const Command& cmd) {
     if (before==UINT_MAX) return;
     auto& saved=recordFor(cmd);
+    // Emission scroll and sphere-map view rows come from live preshaders.
+    // They can transfer color ownership but must refresh constants each draw.
     const bool valid=writing && !published && g_frame_draws==draws+1 &&
-        g_recorded_draws==before+1 && staticColor.owned==owned+1;
+        g_recorded_draws==before+1 && staticColor.owned==owned+1 &&
+        !requiresLiveConstants(staticColor.lastOwnedProgram) &&
+        trackedScenery(writing->draws[before].mesh_hash);
     unsigned run=1;
     if (saved.matches(cmd,*this)) {
         Command candidate;
         saved.project(cmd,candidate);
         if (!valid || memcmp(&candidate,&writing->draws[before],sizeof(candidate))) {
             if (++different<=5) log_line("NI_REPLAY: mismatch mesh=%x valid=%d run=%u",cmd.object_id,int(valid),saved.verified);
+            guard.reject(cmd.object_id,mesh_generation);
+            saved.verified=0;
+            return;
         } else {
             run=saved.verified+1;
             if (++verifiedCount%10000==0)
@@ -103,7 +113,8 @@ void ReplayProbe::finish(const Command& cmd) {
     if (valid) {
         saved={cmd,writing->draws[before],caller,properties,lights,g_stats.frame_index,mesh_generation,texture_generation,run};
         memcpy(saved.bindings,bindings,sizeof(bindings));
-        saved.edits=skin::ResourceTag::edits.load(std::memory_order_relaxed);
+        // A successful owned draw has already passed trackedScenery().
+        saved.streams=meshStreams[saved.output.mesh_hash-1];
     }
     else if (cmd.object_id==saved.input.object_id) saved.verified=0;
 }

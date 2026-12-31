@@ -1,4 +1,5 @@
 #pragma once
+#include "scenery_guard.hpp"
 #include <windows.h>
 #include <d3d9.h>
 #include <wrl/client.h>
@@ -107,7 +108,7 @@ inline Microsoft::WRL::ComPtr<Pose> lookup(IDirect3DResource9* vb) {
 // ticket changes whenever ANY stream changes, even if an earlier writer had
 // already modified the other streams many times.
 struct ResourceTag {
-    inline static std::atomic<uint64_t> edits{0};
+    inline static scene::StreamWrites writes{};
     inline static constexpr GUID key{0x91a34ae0,0xf6e9,0x4d6a,{0xa5,0x74,0x08,0x61,0x32,0x3b,0x68,0x90}};
     uint32_t id{};
     uint64_t revision{}; // zero until vertex tracking is armed
@@ -124,7 +125,7 @@ struct ResourceTag {
     static void written(IDirect3DResource9* vb) {
         auto tag=read(vb);
         if (!tag.revision) return;
-        edits.fetch_add(1,std::memory_order_relaxed);
+        writes.write(tag.id);
         static std::atomic<uint64_t> next{2};
         tag.revision=next.fetch_add(1,std::memory_order_relaxed);
         // Never let an old revision survive a failed metadata write.
@@ -137,6 +138,7 @@ inline bool observe(VB* vb);
 struct StreamRevision {
     uint64_t latest=0;
     bool complete=true;
+    scene::StreamWrites::Ticket ticket{};
     bool matches(uint64_t version) const { return complete && latest && latest==version; }
 };
 
@@ -155,6 +157,7 @@ inline uint32_t resource_identity(IDirect3DResource9* resource,StreamRevision* s
             } else streams->complete=false;
         }
         if (tag.revision>streams->latest) streams->latest=tag.revision;
+        streams->ticket.track(ResourceTag::writes,tag.id);
     }
     if (save && !tag.store(resource)) return 0;
     return tag.id;

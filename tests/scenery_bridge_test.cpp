@@ -141,6 +141,49 @@ int exercise(IDirect3DDevice9* dev,bool feed) {
     }
     REQUIRE(seq>1 && fastChecked);
     if (!feed) REQUIRE(timings.sceneryChecks && !timings.sceneryErrors);
+    if (!feed) {
+        // Train two instances on the same geometry. One disappears on its
+        // audit frame. Its neighbour must keep bypassing native submission.
+        static render_ipc::SharedSlot slot{};
+        writing=&slot;
+        checkStatic=false;
+        worldGrounding=true;
+        staticColor.target=1;
+        render_ipc::SceneDrawCmd draw{};
+        draw.mesh_hash=1;
+        draw.target=1;
+        draw.camera.flags=1;
+        draw.index_count=ni;
+        auto submit=[&](unsigned id,bool visible) {
+            draw.object_id=id;
+            scene::ReplayProbe probe{};
+            if (probe.begin(draw)) return true;
+            if (visible) {
+                slot.draws[g_recorded_draws++]=draw;
+                ++staticColor.owned;
+                ++g_frame_draws;
+            }
+            probe.finish(draw);
+            return false;
+        };
+        constexpr unsigned actorA=0x10030,actorB=0x10040;
+        for (unsigned f=1;f<=4;++f) {
+            g_stats.frame_index=f;
+            REQUIRE(!submit(actorA,true) && !submit(actorB,true));
+        }
+        g_stats.frame_index=5;
+        REQUIRE(!submit(actorA,false));
+        REQUIRE(scene::guard.blocked(actorA,mesh_generation));
+        REQUIRE(submit(actorB,true));
+        ++g_stats.frame_index;
+        skin::ResourceTag::writes.write(9000);
+        REQUIRE(submit(actorB,true));
+        ++g_stats.frame_index;
+        REQUIRE(SUCCEEDED(vb[1]->Lock(0,4,&data,0)));
+        REQUIRE(SUCCEEDED(vb[1]->Unlock()));
+        REQUIRE(!submit(actorB,false));
+        writing=nullptr;
+    }
     return 0;
 }
 }

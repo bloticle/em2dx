@@ -62,12 +62,29 @@ void ShmTransport::respond(uint32_t request, bool success) {
     SetEvent(ready_);
 }
 
+static Completion replyStatus(SharedChannel* channel,uint32_t request) {
+    if (InterlockedCompareExchange(&channel->completed,0,0)!=LONG(request))
+        return Completion::Pending;
+    return InterlockedCompareExchange(&channel->render_ok,0,0)?Completion::Ready:Completion::Failed;
+}
+
+// Completion is authoritative. A timeout is recoverable even if the
+// producer publishes between the wait and the caller handling its result.
+ShmTransport::Reply ShmTransport::await_frame(uint32_t request,bool first) const {
+    if (!channel_ || !ready_ || !request) return Reply::Failed;
+    const auto check=[&] { return replyStatus(channel_,request); };
+    // Initial resource creation can take much longer than a normal frame.
+    auto result=wait_completion(ready_,80,check);
+    if(result==Completion::Pending && (first || live()))
+        result=wait_completion(ready_,first?1920:120,check);
+    if (result==Completion::Pending) return Reply::Late;
+    return result==Completion::Ready?Reply::Ready:Reply::Failed;
+}
+
 bool ShmTransport::await_response(uint32_t request, DWORD timeout_ms) const {
     if (!channel_ || !ready_ || !request) return false;
     return wait_completion(ready_,timeout_ms,[&] {
-        if (InterlockedCompareExchange(&channel_->completed,0,0)!=LONG(request))
-            return Completion::Pending;
-        return InterlockedCompareExchange(&channel_->render_ok,0,0)?Completion::Ready:Completion::Failed;
+        return replyStatus(channel_,request);
     })==Completion::Ready;
 }
 

@@ -599,10 +599,12 @@ struct Companion {
             return true;
         }
         // Resuming recreates the HUD without the solo camera variable.
-        // Wait for the gameplay movie, then restore only if its state changed.
+        // Poll every frame until the gameplay movie confirms solo view,
+        // then back off to a periodic check.
         if(view() && now>=checkHudAt) {
-            if(!notifyHud(true,2,true) && notifyHud(false,0,true)) notifyHud(true,2);
-            checkHudAt=now+250;
+            const bool synced=notifyHud(true,2,true);
+            if(!synced && notifyHud(false,0,true)) notifyHud(true,2);
+            checkHudAt=now+(synced?250:16);
         }
         if(pulse.done(now)) {finish();return true;}
         net::Pad p{};
@@ -610,9 +612,9 @@ struct Companion {
             memcpy(&p,&pad,sizeof(p));
             p.buttons&=~XINPUT_GAMEPAD_LEFT_THUMB;
 #if defined(EM2DX_ALLY_TEST) && defined(EM2DX_NET_TEST) && defined(EM2DX_TRAVEL_TEST)
-            mapping::hostActions.merge(p,[&](int k){return now<walk?k=='W':key(k);});
+            mapping::hostActions.merge(p,[&](int k){return now<walk?k=='W':key(k);},false,Ports::tuningPoll.exchange(false));
 #else
-            mapping::hostActions.merge(p,key);
+            mapping::hostActions.merge(p,key,false,Ports::tuningPoll.exchange(false));
 #endif
         } else if(pulse.driving(now)) {
             if(pulse.action==solo::Jump) p.buttons=XINPUT_GAMEPAD_A;
@@ -1332,6 +1334,7 @@ bool install() {
         clockHook.install(at(0xce71d0),measure,7)) {
         log_line("ONLINE: camera-relative movement supported=%u",unsigned(online::walking::install()));
         log_line("ONLINE: gameplay and menu input routing supported=%u",unsigned(online::Ports::installScan()));
+        log_line("COOP: keyboard tuning supported=%u",unsigned(online::Ports::installTuning()));
         log_line("ONLINE: host boss rolls supported=%u",unsigned(installBossRolls()));
         log_line("ONLINE: script bridge supported=%u",unsigned(online::scripts::install()));
         log_line("ONLINE: race launch detection supported=%u",unsigned(online::racing::install()));

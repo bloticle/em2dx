@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <cstdint>
 #include <cstring>
+#include "arena_commit.hpp"
 
 namespace em2dx::render_ipc {
 
@@ -47,10 +48,10 @@ class TexArenaHandle {
 public:
     ~TexArenaHandle() { close(); }
 
-    bool open_or_create(const wchar_t* name = kTexArenaName) {
+    bool open_or_create(const wchar_t* name = kTexArenaName,bool demand=false) {
         close();
         DWORD total_sz = static_cast<DWORD>(sizeof(TexArena));
-        mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, total_sz, name);
+        mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | (demand?SEC_RESERVE:0), 0, total_sz, name);
         if (!mapping_) return false;
         bool created = (GetLastError() != ERROR_ALREADY_EXISTS);
         void* p = MapViewOfFile(mapping_, FILE_MAP_ALL_ACCESS, 0, 0, total_sz);
@@ -60,6 +61,10 @@ public:
             return false;
         }
         arena_ = static_cast<TexArena*>(p);
+        if (!pages_.begin(arena_,offsetof(TexArena,data),demand)) {
+            close();
+            return false;
+        }
         if (created) {
             arena_->magic = kTexArenaMagic;
             arena_->version = kTexArenaVersion;
@@ -86,17 +91,21 @@ public:
     bool is_open() const { return arena_ != nullptr; }
     TexArena* get() const { return arena_; }
 
+    bool ensure_data(uint32_t end) {
+        return arena_ && pages_.ensure(arena_->data,end,kTexDataBytes);
+    }
     bool alloc_slice(uint32_t bytes, uint32_t& out_offset) {
-        if (!arena_ || bytes == 0) return false;
+        if (!arena_ || bytes == 0 || bytes > kTexDataBytes) return false;
         uint32_t aligned = (bytes + 15u) & ~15u;
         uint32_t cur = arena_->data_write_cursor;
-        if (cur + aligned > kTexDataBytes) return false;
+        if (cur > kTexDataBytes-aligned || !ensure_data(cur+aligned)) return false;
         out_offset = cur;
         arena_->data_write_cursor = cur + aligned;
         return true;
     }
 
 private:
+    ArenaCommit pages_;
     HANDLE mapping_ = nullptr;
     TexArena* arena_ = nullptr;
 };

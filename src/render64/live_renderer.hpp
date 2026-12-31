@@ -1,4 +1,5 @@
 #pragma once
+#include <memory>
 #include <span>
 #include "../core/texture_options.hpp"
 #include <deque>
@@ -192,6 +193,15 @@ private:
         RoomHistory room;
         BounceHistory bounce;
         bindings::CrystalHistory crystals;
+        struct RoomEmitter {
+            DirectX::XMFLOAT4 center; // xyz, range
+            DirectX::XMFLOAT4 energy; // rgb, core
+            uint32_t object{};
+            uint32_t first{};
+        };
+        std::vector<RoomEmitter> roomEmitters;
+        DirectX::XMFLOAT3 roomEye{};
+        bool roomEyeValid{};
     };
     std::array<ViewLighting,3> lightingViews_{};
     bool fallsRoom_=false;
@@ -202,6 +212,36 @@ private:
     };
     std::vector<StaticCaster> staticCasters_;
     std::vector<em2dx::render_ipc::SceneDrawCmd> shadowDraws_;
+    // Stable between arena synchronization and the last pass of this view.
+    struct PreparedDraw {
+        const UploadedMesh* mesh{};
+        const UploadedMesh::LayerStream* layer{};
+        unsigned resident{};
+    };
+    std::vector<PreparedDraw> prepared_;
+    // One outstanding view per renderer. The worker never records commands.
+    struct TexturePreparation {
+        PTP_WORK work{};
+        LiveRenderer* renderer{};
+        render_ipc::TexArenaHandle* arena{};
+        double ms{};
+        UINT added{};
+        bool done{};
+        void run();
+        static void CALLBACK callback(PTP_CALLBACK_INSTANCE,void*,PTP_WORK);
+    } textureJob_;
+    struct Preparation {
+        LiveRenderer* renderer{};
+        std::span<const render_ipc::SceneDrawCmd> draws;
+        UINT target{};
+        bool world{},basis{},complete{};
+        PTP_WORK work{};
+        void run();
+        static void CALLBACK callback(PTP_CALLBACK_INSTANCE,void*,PTP_WORK);
+    } preparation_;
+    bool reportedDepthBatch_{};
+
+    PreparedDraw prepare_draw(const render_ipc::SceneDrawCmd&, UINT target, bool world, bool basis) const;
     UINT visuals_=0,anisotropy_=16;
     bool waterDrops_=true, inkDrips_=true, drewInk_=false;
     ink::History inkHistory_[3]{};
@@ -221,7 +261,7 @@ private:
     bool create_cb_buffer();
     ID3D12PipelineState* pipeline_for(const render_ipc::SceneDrawCmd& dc, bool reflection=false, bool basis=false,
         bool layer=false, bool opaque=false, bool interior=false, bool threads=false,
-        bindings::SceneryLights lighting=bindings::SceneryLights::General, bool fullMaterial=false);
+        bindings::SceneryLights lighting=bindings::SceneryLights::General, bool fullMaterial=false, bool hdr=false);
     Microsoft::WRL::ComPtr<ID3D12PipelineState> cameraDepth_[3];
     Microsoft::WRL::ComPtr<ID3D12Resource> sunDepth_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> sunPipeline_, solidShadow_, contactShadow_;
@@ -296,7 +336,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dsv_heap_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> pp_srv_heap_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> pp_rtv_heap_;
-    Microsoft::WRL::ComPtr<ID3D12Resource> scene_rt_, reflection_rt_, composite_rt_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> scene_rt_, reflection_rt_, composite_rt_, refract_rt_;
     Microsoft::WRL::ComPtr<ID3D12Resource> bloom_a_, bloomMask_;
     Microsoft::WRL::ComPtr<ID3D12Resource> bloom_b_;
     UINT bloom_w_ = 0;
@@ -317,6 +357,16 @@ private:
     UINT64 fence_value_ = 0;
     UINT64 frame_fence_values_[kMaxFrameBuffers]{};
 
+    // Indirect camera depth uses the same fenced frame ring as the constants.
+    struct DepthCommand {
+        D3D12_GPU_VIRTUAL_ADDRESS camera,object;
+        D3D12_VERTEX_BUFFER_VIEW vertices;
+        D3D12_INDEX_BUFFER_VIEW indices;
+        D3D12_DRAW_INDEXED_ARGUMENTS draw;
+    };
+    Microsoft::WRL::ComPtr<ID3D12CommandSignature> depthSignature_;
+    std::array<std::vector<DepthCommand>,6> depthBatches_;
+    static constexpr UINT64 depthBytes=sizeof(DepthCommand)*kMaxLiveDraws;
     Microsoft::WRL::ComPtr<ID3D12Resource> cb_upload_;
     uint8_t* cb_mapped_ = nullptr;
     UINT cb_slot_stride_ = 256;
@@ -362,6 +412,20 @@ private:
     } colors_;
     UINT64 localGeometryBytes_{};
     std::deque<GeometryPage> geometryPages_, staticPages_;
+    struct Decoded {
+        std::vector<float> vertices;
+        uint32_t revision{};
+        const uint8_t* src{};
+        uint32_t bytes{},stride{};
+        PTP_WORK work{};
+        bool done{};
+        void run();
+        static void CALLBACK callback(PTP_CALLBACK_INSTANCE,void*,PTP_WORK);
+        ~Decoded() { if(work) CloseThreadpoolWork(work); }
+    };
+    std::unique_ptr<Decoded[]> decoded_;
+    const uint8_t* vertex_source(const render_ipc::MeshAssetEntry&,const uint8_t*) const;
+    void prepare_vertices(const render_ipc::AssetArena&,UINT);
     std::unordered_map<uint32_t, UploadedMesh> meshes_;
     uint32_t mesh_generation_=0, texture_generation_=0;
     uint64_t particle_depth_frame_{};
