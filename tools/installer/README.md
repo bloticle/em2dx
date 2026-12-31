@@ -24,6 +24,13 @@ py -3.13 tools/installer/check.py $game
 
 Set `EM2DX_REDIST` and `EM2DX_DXREDIST` if the VC++ or June 2010 DirectX installers are elsewhere. Setup checks runtime hashes before packaging.
 
+## Antivirus warnings
+
+Scanners can flag unsigned installers by reputation or machine learning alone. Two things help:
+
+1. Sign it with a code signing certificate. Set `EM2DX_SIGN_CERT` to the certificate's SHA-1 thumbprint and `build.py` signs Setup and the programs inside it. Set `EM2DX_SIGNTOOL` if `signtool.exe` is not on `PATH`, and `EM2DX_TIMESTAMP` to use another timestamp server. This is separate from `release.pub`, which only the updater checks.
+2. Report false positives for each release, for example to [Microsoft](https://www.microsoft.com/wdsi/filesubmission) as a software developer.
+
 ## Publishing an update
 
 1. Increase the version. Use three numbers from 0 to 255.
