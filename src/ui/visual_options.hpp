@@ -347,6 +347,8 @@ struct VisualMenu {
                               ltStart=86,ltFull=87,rtStart=88,rtFull=89,
                               confirmDisplay=90,discardDisplay=91,backDisplay=92,
                               previousDisplay=93,resetChoice=94,cycleIcons=95,lastCommand=cycleIcons;
+    // Remember commands because device availability can move buttons.
+    std::array<unsigned,lastCommand+1> lastCommandByPage{};
     static constexpr const char* extraTitles[]={"World & Gameplay","Lights & Ink","Gameplay","Surface Effects",
         "Particle Effects","Light Sources","Ink & Extras","Action Lights","Scene Lights","Light Range","Light Color","Jump Splashes"};
     static_assert(jumpPage-more+1==std::size(extraTitles));
@@ -365,6 +367,8 @@ struct VisualMenu {
     unsigned activeVoices() const {return page?pending.voiceMask:saved.voiceMask;}
     unsigned activeQuakes() const { return page?pending.quakeMask:saved.quakeMask; }
     void changePage(unsigned command,const wchar_t* config) {
+        if(!page) lastCommandByPage.fill(0);
+        if(page && page<lastCommandByPage.size()) lastCommandByPage[page]=command;
         failed=false;
         if(onButtons() && command>=firstKey && command<=lastKey) {
             const auto key=command-firstKey;
@@ -586,10 +590,12 @@ struct VisualMenu {
         // Keep the focus map and visibility in one place for both movies.
         struct Row { unsigned left,right; };
         Row rows[8]{};
+        unsigned ids[17]{};
         unsigned count=0;
         auto row=[&](unsigned left,unsigned right) { rows[count++]={left,right}; };
         auto widget=[&](unsigned index,const char* label,unsigned id,bool visible,unsigned value){
             char key[12]{};
+            if(index<17) ids[index]=visible?id:0;
             sprintf_s(key,"v%u",index);
             sink.boolean(key,visible);
             key[0]='i';sink.number(key,id);
@@ -751,8 +757,6 @@ struct VisualMenu {
                     if (!pending.icons[lookPad] && glyph::detected[lookPad].load())
                         sprintf_s(icons,"Auto  (%s)",glyph::names[padStyle(lookPad)]);
                     else sprintf_s(icons,"Icons  %s",glyph::names[pending.icons[lookPad]]);
-                    // Scaleform focuses the first item on refresh. Keep
-                    // the icon cycle there so repeated presses work.
                     widget(9,icons,cycleIcons,true,0);
                     selector(10,"Move",moveResponse,p.moveGain);
                     selector(11,"Look X",lookX,p.lookGain);
@@ -841,6 +845,13 @@ struct VisualMenu {
                 row(13,14);
             }
         }
+        const auto selectedCommand=page<lastCommandByPage.size()?lastCommandByPage[page]:0;
+        unsigned focus=0;
+        if(selectedCommand) for(unsigned i=0;i<count;++i) {
+            if(ids[rows[i].left]==selectedCommand) {focus=i*2;break;}
+            if(ids[rows[i].right]==selectedCommand) {focus=i*2+1;break;}
+        }
+        sink.number("focus",focus);
         sink.number("rows",count);
         for(unsigned i=0;i<count;++i) {
             char key[12]{};

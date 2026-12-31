@@ -82,13 +82,25 @@ inline bool notifyHud(bool joined,int view=0,bool probe=false) {
     };
     const char* state="_level0.container._oswaldControlled";
     const double before=query(state);
-    if (probe) return before>=0 && query("_level0.container.p2cursor._x")>=0;
+    if (probe) {
+        if(before<0 || query("_level0.container.p2cursor._x")<0) return false;
+        return !view || (before==value.number && query("_level0.container.dxv")==view);
+    }
+    const bool relayout=before==1 && joined && query("_level0.container.dxv")!=view;
     if (before>=0) {
         const Value mode{2,empty,double(view)}; // UIInterface type 2 is numeric. 3 is Boolean.
         reinterpret_cast<Write>(at(0xa0a4c0))(ui,"_level0.container.dxv",&mode);
     }
-    if (before>=0 && before!=value.number && query("_level0.container.p2cursor._x")>=0)
-        reinterpret_cast<Write>(at(0xa0a4c0))(ui,"_level0.container.oswaldControlled",&value);
+    if (before>=0 && (relayout || before!=value.number) && query("_level0.container.p2cursor._x")>=0) {
+        // The movie ignores an unchanged controller flag. Invalidate the
+        // backing value so its setter also rebuilds cursor and pane positions.
+        auto write=reinterpret_cast<Write>(at(0xa0a4c0));
+        if(relayout) {
+            const Value unset{3,empty,0.0};
+            write(ui,state,&unset);
+        }
+        write(ui,"_level0.container.oswaldControlled",&value);
+    }
     log_line("NI_COOP: HUD join=%d controlled=%g->%g oswald=%g p1x=%g p2x=%g",
              joined,before,query(state),query("_level0.container.oswald._visible"),
              query("_level0.container.p1cursor._x"),query("_level0.container.p2cursor._x"));
@@ -96,9 +108,52 @@ inline bool notifyHud(bool joined,int view=0,bool probe=false) {
 }
 #endif
 // tools/coop_hud_x360.py imports the original stage clips and their
-// dependencies before the PC Hud class. Only rewrite this class's controls
+// dependencies before the PC Hud class. Rewrite only HUD control logic
 // in the loader buffer. All artwork, status bindings and timeline actions
 // remain in the converted pack. Unmodified and unknown movies pass through.
+// Both photo sprites contain the original showsplit timeline. The Xbox
+// sprite has no full-screen "show" label and names its fourth button
+// b_back instead of b_toggle. Dispatch inside show so re-entry after a
+// pause uses the current view as well. Called after the full movie CRC.
+inline bool patchPhotoMode(uint8_t* movie) {
+    constexpr unsigned start=173309,end=173666;
+    ui::Bytes code;
+    auto emit=[&](std::initializer_list<uint8_t> bytes){code.insert(code.end(),bytes);};
+    auto field=[&](const char* name) {
+        auto len=std::strlen(name);
+        emit({0x96,uint8_t(len+2),0,0});
+        code.insert(code.end(),name,name+len+1);
+        emit({0x4e});
+    };
+    auto self=[&](){emit({0x96,2,0,4,1});};
+    auto call=[&](uint8_t key){emit({0x96,9,0,7,0,0,0,0,4,1,8,key,0x52,0x17});};
+    auto branch=[&](){emit({0x9d,2,0,0,0});return code.size();};
+    auto finish=[&](size_t at){
+        code[at-2]=uint8_t(code.size()-at);
+        code[at-1]=uint8_t((code.size()-at)>>8);
+    };
+    auto copy=[&](unsigned a,unsigned b){code.insert(code.end(),movie+a,movie+b);};
+    self();field("b_back");emit({0x12});
+    auto mickey=branch();
+    self();field("b_back");emit({0x96,4,0,8,6,5,0,0x4f}); // _visible=false
+    call(34); // showSplit
+    emit({0x96,1,0,3,0x3e});
+    finish(mickey);
+    self();field("_parent");field("_oswaldControlled");emit({0x12});
+    auto solo=branch();
+    self();field("_parent");field("dxv");
+    auto full=branch();
+    call(34);
+    emit({0x96,1,0,3,0x3e});
+    finish(solo);finish(full);
+    copy(start,173379); // show, brackets and marker visibility
+    call(36); // init already assigns all four native input designations
+    copy(173592,end); // restore prompts and clear _isSplit
+    if(code.size()>end-start) return false;
+    code.resize(end-start,0);
+    std::memcpy(movie+start,code.data(),code.size());
+    return true;
+}
 inline constexpr unsigned kDiscHudSize=195904;
 inline bool extendHud(uint8_t* data, unsigned size, bool horizontal=false) {
     if (!data || size!=kDiscHudSize || ui::movieCrc(data,size)!=0x014f156eu) return false;
@@ -112,6 +167,14 @@ inline bool extendHud(uint8_t* data, unsigned size, bool horizontal=false) {
     auto word=[&](unsigned n){byte(n);byte(n>>8);};
     auto patch=[&](size_t i,size_t n){out[i]=uint8_t(n);out[i+1]=uint8_t(n>>8);};
     copy(first,0x2b2bc);
+    // Hud._setGeometry computes Mickey's left inset as offsetWidth +
+    // offsetX. Mirror that inset at the right edge, including the quest
+    // timer. noOswald inherits its position from oswald._x below.
+    // Both instructions are in the unchanged prefix covered by the CRC.
+    for(unsigned op:{0x2b137u,0x2b1e0u}) {
+        if(out[op-first]!=0x47) return false;
+        out[op-first]=0x0b; // screenWidth - offsetWidth - offsetX
+    }
     constexpr size_t skip=0x29df3-first;
     // Operand indices refer to the unchanged Hud constant pool.
     enum {
@@ -219,7 +282,7 @@ inline bool extendHud(uint8_t* data, unsigned size, bool horizontal=false) {
     copy(0x2beb3,0x2beb5);
     if(out.size()>last-first) return false;
     out.resize(last-first,0); // padding after ActionEnd, before next GFx tag
-    if (!extendChoices(data)) return false;
+    if (!patchPhotoMode(data) || !extendChoices(data)) return false;
     std::memcpy(pc+first,out.data(),out.size());
     return true;
 }

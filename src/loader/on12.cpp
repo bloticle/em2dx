@@ -104,6 +104,73 @@ public:
         return api->CreateDevice(adapter,type,hwnd,flags,pp,out);
     }
 };
+namespace {
+// Migrate launches which hung before 1.0.8 could record a pending boot.
+// Only consider the last device. Ignore earlier failures after a good boot.
+bool previousIntroStalled(const wchar_t* path) {
+    FILE* f=_wfopen(path,L"rb");
+    if(!f) return false;
+    if(_fseeki64(f,-256*1024,SEEK_END)) rewind(f);
+    char line[1024];
+    unsigned consecutive=0;
+    bool translated=true; // A long stall can push NI_ON12 outside the tail.
+    while(fgets(line,sizeof line,f)) {
+        if(auto* device=strstr(line,"NI_ON12: interop=")) {
+            translated=strstr(device,"interop=00000000")!=nullptr;
+            consecutive=0;
+        } else if(strstr(line,"NI_TITLE:")) {
+            translated=false;
+            consecutive=0;
+        } else if(translated && strstr(line,"DX9_BRIDGE: frame=")) {
+            consecutive=strstr(line," draws=6 rec=0 tris=12 ")?consecutive+1:0;
+        }
+    }
+    fclose(f);
+    return consecutive>=2;
+}
+
+struct Boot {
+    wchar_t pending[MAX_PATH]{};
+    bool rescue=false;
+    bool armed=false;
+    Boot() {
+        if(em2dx::twinTest()) return;
+        wchar_t path[MAX_PATH]{};
+        HMODULE self{};
+        if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&EM2DXPresentationQueue),&self)) return;
+        auto n=GetModuleFileNameW(self,path,MAX_PATH);
+        if(!n || n>=MAX_PATH) return;
+        auto slash=wcsrchr(path,L'\\');
+        if(!slash || slash-path+32>=MAX_PATH) return;
+        slash[1]=0;
+        wcscpy_s(pending,path);
+        wcscat_s(pending,L"em2dx_boot_recovery.flag");
+        if(GetFileAttributesW(pending)!=INVALID_FILE_ATTRIBUTES) {
+            rescue=true;
+            return;
+        }
+        wcscat_s(path,L"em2dx.log");
+        rescue=previousIntroStalled(path);
+        // Arm before D3D12 creation, even if Present never runs.
+        HANDLE file=CreateFileW(pending,GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(file!=INVALID_HANDLE_VALUE) {
+            CloseHandle(file);
+            armed=!rescue;
+        }
+    }
+};
+Boot* activeBoot{};
+}
+extern "C" DWORD WINAPI EM2DXBootReady() {
+    if(!activeBoot) return 0;
+    if(activeBoot->rescue) return 2;
+    if(!activeBoot->armed || !DeleteFileW(activeBoot->pending)) return 3;
+    activeBoot->armed=false;
+    return 1;
+}
+
 extern "C" IDirect3D9* WINAPI Direct3DCreate9(UINT sdk) {
     auto lib=runtime();
     if(!lib) return nullptr;
@@ -116,10 +183,13 @@ extern "C" IDirect3D9* WINAPI Direct3DCreate9(UINT sdk) {
 #endif
     // All factories in a process must agree, including the dummy device.
     static const bool manual=GetFileAttributesW(L"em2dx_native9.flag")!=INVALID_FILE_ATTRIBUTES;
-    static const bool rescue=GetFileAttributesW(L"em2dx_boot_recovery.flag")!=INVALID_FILE_ATTRIBUTES;
     static const bool wine=GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"wine_get_version")!=nullptr;
     const bool safe=wcsstr(GetCommandLineW(),L"--safe-mode")!=nullptr;
-    if (!manual && !safe && !rescue && !wine) {
+    if(!manual && !safe && !wine) {
+        static Boot boot;
+        activeBoot=&boot;
+    }
+    if (activeBoot && !activeBoot->rescue) {
         auto make=reinterpret_cast<PFN_Direct3DCreate9On12>(GetProcAddress(lib,"Direct3DCreate9On12"));
         D3D9ON12_ARGS opt{}; opt.Enable9On12=TRUE;
         // Keep opaque import and the game's overlay on the same timeline.

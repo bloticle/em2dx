@@ -19,6 +19,7 @@ struct ReplayProbe {
     bool begin(const render_ipc::SceneDrawCmd& cmd);
     void finish(const render_ipc::SceneDrawCmd& cmd);
 };
+void capture_meshes(bool enabled);
 bool install();
 void uninstall();
 // Only valid during the original Gamebryo mesh submission on this thread.

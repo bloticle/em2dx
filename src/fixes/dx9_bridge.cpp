@@ -64,7 +64,7 @@
 #include <unordered_map>
 
 namespace em2dx {
-namespace ui { extern std::atomic<bool> titleLoaded; }
+namespace ui { extern std::atomic<bool> titleLoaded,renderEffects; }
 namespace coop { extern thread_local bool splitPass; extern thread_local unsigned fluidPane; void beforeDeviceReset(IDirect3DDevice9*); }
 
 namespace {
@@ -4243,29 +4243,15 @@ HRESULT STDMETHODCALLTYPE detour_present(IDirect3DDevice9* dev, const RECT* src,
     static bool prepared=false;
     // During the opening movie the translated device can submit the same
     // six quads at over 1,000 FPS. Leave time for the loader to advance.
-    static ULONGLONG stalledSince{};
-    static bool marked=false;
-    constexpr auto recovery=L"em2dx_boot_recovery.flag";
     const bool title=ui::titleLoaded.load(std::memory_order_relaxed);
     if(!prepared && !title && translated && !twinTest() &&
-       g_frame_draws==6 && g_frame_tris==12 && !g_recorded_draws) {
-        const auto now=GetTickCount64();
-        if(!stalledSince) stalledSince=now;
-        if(!marked && now-stalledSince>=30000) {
-            HANDLE file=CreateFileW(recovery,GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
-            if(file!=INVALID_HANDLE_VALUE) {
-                CloseHandle(file);
-                marked=true;
-                log_line("NI_BOOT: stalled before title, next launch will use native D3D9");
-            }
-        }
-        Sleep(4);
-    } else if(stalledSince) {
-        stalledSince=0;
-        if(marked) {DeleteFileW(recovery);marked=false;}
-    }
+       g_frame_draws==6 && g_frame_tris==12 && !g_recorded_draws) Sleep(4);
     if(!prepared && (title || g_frame_tris>1000)) {
         prepared=true;
+        if(auto mod=GetModuleHandleW(L"d3d9.dll")) {
+            auto ready=reinterpret_cast<DWORD(WINAPI*)()>(GetProcAddress(mod,"EM2DXBootReady"));
+            if(ready) log_line("NI_BOOT: ready status=%lu translated=%d",ready(),int(translated));
+        }
         Microsoft::WRL::ComPtr<IDirect3DDevice9On12> dx;
         dev->QueryInterface(IID_PPV_ARGS(&dx));
         if (dx && g_arena.is_open() && scene::OpaqueHooks::resetReady()) {
@@ -4276,6 +4262,7 @@ HRESULT STDMETHODCALLTYPE detour_present(IDirect3DDevice9* dev, const RECT* src,
                 log_line("NI_PIPELINES: active=%u",unsigned(nativePipelines.install(dx.Get())));
             prepare_paint_programs(dev);
             scene::OpaqueHooks::streams(dev,[](IDirect3DDevice9* device,IDirect3DResource9* data,unsigned bytes) {
+                if (!capture_frame) return;
                 if (warmup.owns(device)) skin::prepareUpload(data,bytes);
                 warmup.enqueue(device,data,bytes);
             });
@@ -4514,14 +4501,18 @@ HRESULT STDMETHODCALLTYPE detour_present(IDirect3DDevice9* dev, const RECT* src,
     warmup.present(dev,!drew_opaque && !incomplete);
     if (incomplete) log_line("NI_MISS: withheld incomplete World color frame=%llu",g_stats.frame_index);
     drew_opaque=false;
-    if (!published) publish(dev,g_stats.frame_index,0,0,false);
+    if (!published && (capture_frame || writing)) publish(dev,g_stats.frame_index,0,0,false);
     if (returned) recycle_arenas();
     returned=false;
     scene_target=0;
     opaqueBoundary={};
     published = false;
     liveHelper.poll();
-    capture_frame = g_shm.wants_scene();
+    // A connected helper can idle while the player has all effects off.
+    // Keep the original draw path and HUD, skipping capture and GPU handoff.
+    capture_frame = g_shm.wants_scene() && (ui::renderEffects.load(std::memory_order_relaxed) ||
+        (g_shm.channel()->observer_tick && GetTickCount()-DWORD(g_shm.channel()->observer_tick)<=500));
+    scene::capture_meshes(capture_frame);
     // Keep all stages of a grounding pass on the same path across hot switches.
     worldGrounding=capture_frame && final_pair!=PairStage::Retail &&
         g_shm.live() && g_shm.channel()->world_lighting;

@@ -103,7 +103,8 @@ class Movie:
         elif method.startswith("__get__"):
             return obj[method[7:]]
         elif method == "activate" and "items" in obj:
-            obj["activeItem"] = obj["items"][0][0]
+            index = (args[0] if args else 0) or 0
+            obj["activeItem"] = obj["items"][index//2][index%2]
         return None
 
     def run(self, method, *args):
@@ -174,6 +175,8 @@ class Movie:
                     s.append(str(a)+str(b) if isinstance(a, str) or isinstance(b, str) else a+b)
                 elif op == 0x0a:
                     s.append(a+b)
+                elif op == 0x0b:
+                    s.append(a-b)
                 elif op == 0x0d:
                     s.append(a/b)
                 elif op == 0x0c:
@@ -480,6 +483,7 @@ def exercise(data, actions, runner):
                         bits_before = m.payload["bits"]
                         m.run("_goBack")
                         home()
+                        assert v["_list"]["activeItem"] is v[name], heading
                         assert m.payload["bits"] == bits_before and path.read_bytes() == original
                 assert v["z6"]["label"]=="Textures" and v["z7"]["label"]=="Effect Strengths"
                 def display_values():
@@ -500,6 +504,7 @@ def exercise(data, actions, runner):
                     m.press(k)
                 assert display_values()[2:]==["1024 x 768","Game AA Off","Dynamic  Off","Ground  Low"]
                 m.run("_goBack")
+                assert v["_list"]["activeItem"] is v["z9"]
                 m.press("z9")
                 assert display_values()[2]=="1024 x 768"
                 m.press("z5")
@@ -527,6 +532,7 @@ def exercise(data, actions, runner):
                 m.press("z9")
                 m.run("_goBack")
                 assert v["t_title"]["text"]=="Image"
+                assert v["_list"]["activeItem"] is v["z8"]
                 def textures():
                     assert v["t_title"]["text"]=="Textures (restart)"
                     rows=v["_list"]["items"]
@@ -563,8 +569,10 @@ def exercise(data, actions, runner):
                 visual_bits = m.payload["bits"]
                 m.run("_goBack")
                 assert v["t_title"]["text"]=="Image" and v["z6"]["label"]=="Textures"
+                assert v["_list"]["activeItem"] is v["z7"]
                 m.run("_goBack")
                 home()
+                assert v["_list"]["activeItem"] is v["z9"]
                 def inputs():
                     assert v["t_title"]["text"]=="Input & Access"
                     assert [[w["label"] for w in row] for row in v["_list"]["items"]] == [

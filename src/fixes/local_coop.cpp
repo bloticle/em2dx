@@ -436,7 +436,7 @@ struct Companion {
     solo::Restart restart;
     solo::Pulse pulse;
     bool joined{},ending{};
-    uint64_t started{},map{};
+    uint64_t started{},map{},checkHudAt{};
     unsigned first{};
     bool view() const {return joined && pulse.direct();}
     bool busy() const {return pulse.action!=solo::None;}
@@ -591,11 +591,18 @@ struct Companion {
             log_line("SOLO: active action=%u",unsigned(pulse.action));
         }
         if(!gameplay || !focused) {
+            checkHudAt=0;
             net::Pad menu{};
             if(view() && focused) memcpy(&menu,&pad,sizeof(menu));
             Ports::apply(menu);
             if(!view()) finish();
             return true;
+        }
+        // Resuming recreates the HUD without the solo camera variable.
+        // Wait for the gameplay movie, then restore only if its state changed.
+        if(view() && now>=checkHudAt) {
+            if(!notifyHud(true,2,true) && notifyHud(false,0,true)) notifyHud(true,2);
+            checkHudAt=now+250;
         }
         if(pulse.done(now)) {finish();return true;}
         net::Pad p{};

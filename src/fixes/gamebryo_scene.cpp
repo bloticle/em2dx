@@ -22,6 +22,7 @@ template<class T> T read(Ptr p, unsigned offset) {
 InlineHook camera_hook, screen_hook, mesh_hook;
 using Camera = void(__thiscall*)(Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr);
 using Single = void(__thiscall*)(Ptr, Ptr);
+thread_local bool captureMeshes=true;
 thread_local Ptr camera_owner,active_mesh;
 thread_local SceneView view;
 thread_local float viewMatrix[16],projectionMatrix[16];
@@ -182,6 +183,7 @@ bool snapshot(Ptr renderer, Ptr mesh, std::optional<SceneDrawCmd>& storage,Repla
 }
 
 void __fastcall mesh_submit(Ptr renderer, void*, Ptr mesh) {
+    if(!captureMeshes) return mesh_hook.original<Single>()(renderer,mesh);
     const auto* timer=measuring?nullptr:bridgeTicks;
     // Recursive mesh submissions belong to their outer engine call.
     if (timer) { measuring=true; depthPass=false; }
@@ -230,6 +232,7 @@ void __fastcall mesh_submit(Ptr renderer, void*, Ptr mesh) {
 }
 }
 
+void capture_meshes(bool enabled) { captureMeshes=enabled; }
 const SubmissionTimes& submission_times() { return submissions; }
 void measure_submissions(const long long* indexedTicks) {
     submissions={};

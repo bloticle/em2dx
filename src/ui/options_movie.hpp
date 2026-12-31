@@ -101,7 +101,7 @@ inline bool extendOptions(uint8_t* data,unsigned size) {
         push({num(150),num(2),19});byte(0x1c);push({110});invoke();
     };
     auto reload=[&]() {
-        on(16,94);call(139);call(32);push({num(0)});on(16,95,1);
+        on(16,94);call(139);call(32);dataField("focus");on(16,95,1);
     };
     constexpr int toggles[]={28,27,200,201,202};
     constexpr int sliders[]={26,25,24,23};

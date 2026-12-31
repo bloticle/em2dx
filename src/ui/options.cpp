@@ -18,6 +18,7 @@
 
 namespace em2dx::ui {
 std::atomic<bool> titleLoaded{};
+std::atomic<bool> renderEffects{true};
 #if defined(_M_IX86)
 namespace {
 InlineHook inflateHook, getHook, setHook;
@@ -42,6 +43,7 @@ void __fastcall onReaction(void* component,void*,const char* const* name,unsigne
 }
 volatile LONG quakeEnabled=15;
 void publishOptions() {
+    renderEffects.store((menu.page?menu.pending:menu.saved).mask!=0,std::memory_order_relaxed);
     tuning::publish(menu.saved.tuningValues,menu.page?menu.pending.tuningValues:menu.saved.tuningValues);
     fov::publish(menu.page?menu.pending.angles:menu.saved.angles);
     const auto& g=menu.saved.game;
@@ -142,6 +144,7 @@ struct ObjectSink {
 };
 void __stdcall populate(void* object) {
     ObjectSink sink{object};
+    sink.number("focus",0);
     if(lobby.open) {lobby.populate(sink);return;}
     sink.boolean("exit",lobby.exit);
     for(auto key:{"h0","h1","h2","h3"}) sink.string(key,"");
